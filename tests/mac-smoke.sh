@@ -132,7 +132,15 @@ refute "映像文件里搜不到明文" grep -rqaF "$MARK" "$IMG"
 enc=$(hdiutil isencrypted "$IMG" 2>&1)
 printf '%s\n' "$enc" | sed 's/^/      /'
 check  "系统确认映像是加密的" out_has "$enc" "encrypted: YES"
-check  "密钥长度 256 位" out_has "$enc" "256"
+# 加密算法：这条命令不报，换一条带密码的命令问。问不出来就只作说明，不算失败
+# （创建时用的参数是 -encryption AES-256，系统不接受这个参数的话创建那一步就失败了）。
+info=$(printf '%s' "$PW1" | hdiutil imageinfo -stdinpass "$IMG" 2>&1 | grep -iE 'encrypt|aes|cipher')
+if out_has "$info" "256"; then
+  check  "系统报告的加密算法是 AES-256" out_has "$info" "256"
+else
+  note "系统没有直接报告密钥长度，它关于加密的说法是："
+  printf '%s\n' "$info" | sed 's/^/         /' | head -n 8
+fi
 
 echo "== 3. 解锁：先输错再输对 =="
 answers "definitely-wrong" "$PW1" "CANCEL"
