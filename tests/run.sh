@@ -119,6 +119,7 @@ stub pgrep <<EOF
 #!/bin/bash
 case "\$*" in
   *ChatGPT.app*) [ -f "$STATE/chatgpt-running" ] && exit 0 ;;
+  *Claude.app*) [ -f "$STATE/claude-running" ] && exit 0 ;;
   *Busy.app*) exit 0 ;;
 esac
 exit 1
@@ -600,6 +601,143 @@ answers "更多…" "打开保险箱里的其他应用" "好"
 check  "界面：保险箱里没有应用时给出指引" dialog_has "保险箱里还没有应用"
 "$CAGE" close >/dev/null
 refute "锁着时 cage run 拒绝" "$CAGE" run Good
+
+echo "== Claude 桌面应用 =="
+CL="$HOME/Applications/Claude.app"
+mkdir -p "$CL/Contents/MacOS"
+echo com.anthropic.claudefordesktop > "$CL/Contents/id"
+echo Claude > "$CL/Contents/exe"
+cat > "$CL/Contents/MacOS/Claude" <<EOF
+#!/bin/bash
+echo "claude-launch config=\$CLAUDE_CONFIG_DIR tmp=\$CLAUDE_CODE_TMPDIR udd=\${CLAUDE_USER_DATA_DIR:-unset} n=\$# args=\$*" >> "$STATE/calls"
+if [ -f "$STATE/no-redirect" ]; then
+  mkdir -p "$HOME/Library/Application Support/Claude"; echo x > "$HOME/Library/Application Support/Claude/Cookies"
+  exit 0
+fi
+[ -f "$STATE/silent" ] && exit 0
+dir="\${1#--user-data-dir=}"
+echo x > "\$dir/Cookies"
+EOF
+chmod +x "$CL/Contents/MacOS/Claude"
+CLDIR="$HOME/Cage/Profiles/Claude"
+
+refute "锁着时不能打开 Claude" "$CAGE" claude-app
+"$CAGE" open >/dev/null
+: > "$STATE/calls"
+check  "打开 Claude" env CLAUDE_USER_DATA_DIR=/somewhere "$CAGE" claude-app
+check  "数据目录用启动参数指向保险箱" grep -qF "n=1 args=--user-data-dir=$CLDIR/app-data" "$STATE/calls"
+check  "Claude Code 目录指向保险箱" grep -qF "claude-launch config=$CLDIR/claude-config tmp=$CLDIR/tmp " "$STATE/calls"
+check  "不把会被忽略的环境变量传进去" grep -qF "udd=unset" "$STATE/calls"
+check  "登录数据写在保险箱里" test -f "$CLDIR/app-data/Cookies"
+refute "外面没有生成 Claude 数据目录" test -e "$HOME/Library/Application Support/Claude"
+"$CAGE" close >/dev/null
+refute "上锁后登录数据不可见" test -e "$CLDIR/app-data/Cookies"
+"$CAGE" open >/dev/null
+
+touch "$STATE/silent"
+out=$("$CAGE" claude-app 2>&1); rc=$?
+check  "什么都没写进保险箱时报警" out_has "$out" "没有把数据写进保险箱"
+check  "报警时返回失败" test "$rc" -ne 0
+rm "$STATE/silent"
+touch "$STATE/no-redirect"
+out=$("$CAGE" claude-app 2>&1)
+check  "仍写在外面时报警并列出位置" out_has "$out" "Library/Application Support/Claude"
+rm "$STATE/no-redirect"
+out=$("$CAGE" claude-app 2>&1)
+check  "外面有残留时提醒封存" out_has "$out" "claude-seal"
+
+echo other.id > "$CL/Contents/id"
+refute "不认识的 Claude 版本被拒绝" "$CAGE" claude-app
+echo com.anthropic.claudefordesktop > "$CL/Contents/id"
+
+echo "== Claude：封存外面的旧数据 =="
+make_claude_outside() {
+  mkdir -p "$HOME/Library/Application Support/Claude" "$HOME/.claude/projects/p" "$HOME/.claude/skills" "$HOME/Claude"
+  echo cookie > "$HOME/Library/Application Support/Claude/Cookies"
+  echo chat > "$HOME/.claude/projects/p/s.jsonl"
+  echo hist > "$HOME/.claude/history.jsonl"
+  echo acct > "$HOME/.claude.json"
+  echo set > "$HOME/.claude/settings.json"
+  echo skill > "$HOME/.claude/skills/a"
+  echo art > "$HOME/Claude/out.txt"
+}
+csealed() { ls -d "$HOME/Cage/Documents/封存的旧 Claude 数据 "* 2>/dev/null | tail -n 1; }
+make_claude_outside
+out=$("$CAGE" audit 2>&1)
+check  "体检列出外面的 Claude 记录" out_has "$out" ".claude/projects"
+touch "$STATE/claude-running"
+refute "Claude 开着时不封存" "$CAGE" claude-seal
+check  "开着时原件不动" test -f "$HOME/.claude/history.jsonl"
+rm "$STATE/claude-running"
+out=$("$CAGE" claude-seal 2>&1); rc=$?
+check  "封存成功" test "$rc" -eq 0
+check  "提醒钥匙串里的令牌要另外退出登录" out_has "$out" "claude /logout"
+S=$(csealed)
+check  "会话记录进了保险箱" test -f "$S/.claude/projects/p/s.jsonl"
+check  "应用数据进了保险箱" test -f "$S/Library/Application Support/Claude/Cookies"
+check  "账号信息进了保险箱" test -f "$S/.claude.json"
+check  "生成的文件进了保险箱" test -f "$S/Claude/out.txt"
+refute "外面的会话记录已删除" test -e "$HOME/.claude/projects"
+refute "外面的应用数据已删除" test -e "$HOME/Library/Application Support/Claude"
+refute "外面的输入历史已删除" test -e "$HOME/.claude/history.jsonl"
+check  "设置没被动" test -f "$HOME/.claude/settings.json"
+check  "技能没被动" test -f "$HOME/.claude/skills/a"
+check  "保险箱本身没被当成 Claude 文件夹" test -d "$HOME/Cage/Documents"
+out=$("$CAGE" audit 2>&1)
+check  "封存后体检不再报" out_has "$out" "没有发现 Claude 的登录信息"
+
+echo "== Claude：图形界面 =="
+CMENU="打开 Claude 桌面应用"
+make_claude_outside
+: > "$STATE/calls"
+answers "更多…" "$CMENU" "封存进保险箱" "好"
+check  "界面里封存并打开" "$CAGE" gui
+refute "外面的会话记录已删除" test -e "$HOME/.claude/projects"
+check  "封存后启动了 Claude" grep -q claude-launch "$STATE/calls"
+check  "对话框的回答都用完了" left
+make_claude_outside
+answers "更多…" "$CMENU" "先不管"
+"$CAGE" gui
+check  "先不管时外面的原件保留" test -f "$HOME/.claude/history.jsonl"
+"$CAGE" claude-seal >/dev/null 2>&1
+mv "$CLDIR/app-data" "$CLDIR/app-data.old"
+answers "更多…" "$CMENU" "好"
+"$CAGE" gui
+check  "第一次打开时说明要重新登录" dialog_has "第一次需要重新登录"
+check  "说明了聊天记录在服务器上" dialog_has "Anthropic 的服务器"
+answers "更多…" "$CMENU"
+"$CAGE" gui
+refute "之后不再重复说明" dialog_has "第一次需要重新登录"
+touch "$STATE/no-redirect"
+answers "更多…" "$CMENU" "好"
+"$CAGE" gui
+check  "界面里仍写在外面时报警" dialog_has "请先不要登录"
+rm "$STATE/no-redirect"
+"$CAGE" claude-seal >/dev/null 2>&1
+: > "$STATE/calls"
+"$CAGE" run "$CL" >/dev/null 2>&1
+check  "通用入口遇到 Claude 自动走专门流程" grep -qF "claude-launch config=$CLDIR/claude-config" "$STATE/calls"
+
+echo "== Claude Code 命令行 =="
+cat > "$TMP/cli/claude" <<EOF
+#!/bin/bash
+echo "claude-cli config=\$CLAUDE_CONFIG_DIR tmp=\$CLAUDE_CODE_TMPDIR token=\${CLAUDE_CODE_OAUTH_TOKEN:-none} args=\$*" >> "$STATE/calls"
+EOF
+chmod +x "$TMP/cli/claude"
+check  "cage claude 能运行" env PATH="$TMP/cli:$PATH" "$CAGE" claude -p hi
+check  "Claude Code 的目录和临时文件在保险箱里" grep -qF "claude-cli config=$CLDIR/claude-config tmp=$CLDIR/tmp token=none args=-p hi" "$STATE/calls"
+refute "没输入令牌时不保存" sh -c "echo | '$CAGE' claude-token"
+refute "没输入时不留令牌文件" test -e "$CLDIR/oauth-token"
+check  "保存令牌" sh -c "echo sk-test-token | '$CAGE' claude-token"
+check  "令牌存在保险箱里" grep -qx "sk-test-token" "$CLDIR/oauth-token"
+env PATH="$TMP/cli:$PATH" "$CAGE" claude >/dev/null
+check  "有令牌时用保险箱里的令牌" grep -qF "token=sk-test-token" "$STATE/calls"
+check  "令牌没有出现在命令行参数里" sh -c "! grep -E '^(hdiutil|open|launchctl) ' '$STATE/calls' | grep -q sk-test-token"
+check  "删除令牌" "$CAGE" claude-token --remove
+refute "令牌文件已删除" test -e "$CLDIR/oauth-token"
+refute "没装 claude 时报错" "$CAGE" claude
+"$CAGE" close >/dev/null
+refute "锁着时 cage claude 拒绝" env PATH="$TMP/cli:$PATH" "$CAGE" claude
 
 echo
 echo "通过 $PASS 项，失败 $FAIL 项"

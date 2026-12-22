@@ -1,4 +1,4 @@
--- Cage desktop app shell.
+-- Mac Mini Client Cage desktop app shell.
 -- install.sh compiles this into an app with osacompile.
 -- It only hands over to ~/.local/bin/cage; all logic lives there.
 -- Keep this file plain ASCII so osacompile reads it the same on every Mac.

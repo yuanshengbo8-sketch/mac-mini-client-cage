@@ -1,5 +1,5 @@
 #!/bin/bash
-# 把 cage 安装到当前用户名下，并在桌面生成一个双击就能用的应用。
+# 把 Mac Mini Client Cage（命令名 cage）安装到当前用户名下，并在桌面生成一个双击就能用的应用。
 # 请用买家自己的 macOS 账号运行，不需要管理员权限。
 
 set -eu
@@ -24,11 +24,11 @@ if ! grep -qF "$LINE" "$PROFILE" 2>/dev/null; then
 fi
 
 # 桌面应用：用系统自带的 osacompile 在本机现场生成，不需要下载任何东西
-APP_NAME="Cage 保险箱.app"
+APP_NAME="Mac Mini Client Cage.app"
 if [ -d "$DESKTOP" ]; then
   # 清掉旧版本留下的快捷方式
   rm -f "$DESKTOP/打开保险箱.command" "$DESKTOP/锁上保险箱.command" "$DESKTOP/保险箱浏览器.command"
-  rm -rf "$DESKTOP/$APP_NAME"
+  rm -rf "$DESKTOP/Cage 保险箱.app" "$DESKTOP/$APP_NAME"
   if osacompile -o "$DESKTOP/$APP_NAME" "$SRC/app/Cage.applescript"; then
     echo "桌面上多了一个应用：$APP_NAME"
   else
@@ -38,5 +38,5 @@ fi
 
 echo
 echo "下一步："
-echo "  双击桌面上的“Cage 保险箱”，按提示设置只有你自己知道的密码。"
+echo "  双击桌面上的“Mac Mini Client Cage”，按提示设置只有你自己知道的密码。"
 echo "  以后把文件或应用拖到这个图标上，就会搬进保险箱；用完双击它，点“上锁”。"

@@ -1,5 +1,5 @@
 #!/bin/bash
-# cage — 只有买家自己知道密码的加密保险箱（macOS）
+# Mac Mini Client Cage（命令名 cage）— 只有买家自己知道密码的加密保险箱（macOS）
 #
 # 原理：用 macOS 自带的 hdiutil 建一个 AES-256 加密磁盘映像。
 # 密码由 hdiutil 自己在终端里询问，本脚本从不读取、保存或传输密码。
@@ -8,10 +8,10 @@
 set -u
 ORIG_PATH="$PATH"
 PATH="/usr/bin:/bin:/usr/sbin:/sbin"
-VERSION="0.4.0"
+VERSION="0.5.0"
 export LC_ALL="en_US.UTF-8"
 CAGE_GUI=0
-GUI_TITLE="Cage 保险箱"
+GUI_TITLE="Mac Mini Client Cage"
 NL=$'\n'
 
 CONFIG_DIR="$HOME/.config/cage"
@@ -553,6 +553,16 @@ cmd_audit() {
     ok "保险箱外面没有发现 ChatGPT / Codex 的登录信息或记录。"
   fi
 
+  say "8b. 保险箱外面的 Claude 数据"
+  outside=$(outside_claude_items)
+  if [ -n "$outside" ]; then
+    note "保险箱外面有 Claude 的登录信息或记录，机主看得到："
+    printf '%s\n' "$outside" | sed 's/^/         /'
+    info "处理办法：退出 Claude，从 Cage 的“更多…”里打开 Claude 桌面应用并选“封存进保险箱”，或运行 cage claude-seal。"
+  else
+    ok "保险箱外面没有发现 Claude 的登录信息或记录。"
+  fi
+
   say "9. Chrome 有没有被统一管理"
   if ls "/Library/Managed Preferences/com.google.Chrome.plist" "/Library/Managed Preferences"/*/com.google.Chrome.plist >/dev/null 2>&1; then
     note "这台电脑给 Chrome 设了管理策略。管理员可以用它给所有 Chrome（包括保险箱浏览器）强制安装扩展。"
@@ -742,6 +752,7 @@ cmd_run() {
   id=$(defaults read "$app/Contents/Info" CFBundleIdentifier 2>/dev/null)
   case "$id" in
     "$CG_BUNDLE_ID")   cmd_chatgpt; return ;;
+    "$CL_BUNDLE_ID")   cmd_claude_app; return ;;
     com.google.Chrome) cmd_browser; return ;;
   esac
   say "正在打开，并检查它把数据写到了哪里…"
@@ -830,12 +841,12 @@ chatgpt_caged_running() {
 
 # 把保险箱外面的登录信息和记录搬进保险箱的 Documents 留档，并从外面删掉。
 # 不会让新应用接着用这些旧数据，只是不让它们留在外面。
+# $1 = 名称（ChatGPT / Claude），$2 = 要封存的路径，每行一个，都必须在主目录下面。
 # 输出封存到的文件夹。返回 1 表示有东西没搬成。
-seal_outside_chatgpt() {
-  local items item rel rc=0
+seal_items() {
+  local label="$1" items="$2" item rel rc=0
   local dest
-  dest="$CAGE_MOUNT/Documents/封存的旧 ChatGPT 数据 $(date +%Y%m%d-%H%M%S)"
-  items=$(outside_chatgpt_items)
+  dest="$CAGE_MOUNT/Documents/封存的旧 $label 数据 $(date +%Y%m%d-%H%M%S)"
   [ -n "$items" ] || return 0
   mkdir -p "$dest" || return 1
   while IFS= read -r item; do
@@ -856,6 +867,10 @@ $items
 EOF
   printf '%s\n' "$dest"
   return "$rc"
+}
+
+seal_outside_chatgpt() {
+  seal_items "ChatGPT" "$(outside_chatgpt_items)"
 }
 
 # 启动 ChatGPT，数据写进保险箱。
@@ -937,6 +952,213 @@ cmd_codex() {
   PATH="$ORIG_PATH"
   command -v codex >/dev/null 2>&1 || die "没找到 codex 命令，请先安装 Codex 命令行。"
   CODEX_HOME="$CG_HOME" exec codex "$@"
+}
+
+# -------------------------------------------------------------- claude
+# Claude 桌面应用（com.anthropic.claudefordesktop，Electron）和 Claude Code。
+#
+# 默认位置（都在保险箱外面）：
+#   ~/Library/Application Support/Claude   桌面应用的登录状态、Cookie、令牌缓存、本地会话
+#   ~/.claude 和 ~/.claude.json            Claude Code 的会话记录、输入历史、账号信息
+#   ~/Claude                               桌面应用生成的文件（可在应用设置里改位置）
+#   系统钥匙串                             Claude Code 的登录令牌
+#
+# 改存办法：
+#   --user-data-dir     桌面应用的数据目录。正式版会丢弃 CLAUDE_USER_DATA_DIR 这个
+#                       环境变量（应用代码里写明），所以只能用启动参数。
+#   CLAUDE_CONFIG_DIR   Claude Code 的目录，官方文档里有；桌面应用里的 Code 也读它。
+#   CLAUDE_CODE_TMPDIR  Claude Code 的临时文件和粘贴的图片，官方文档里有。
+# 桌面应用的日志仍写在 ~/Library/Logs/Claude，改不了。
+
+CL_BUNDLE_ID="com.anthropic.claudefordesktop"
+CL_DATA=""
+CL_CONFIG=""
+CL_TMP=""
+CL_TOKEN=""
+CL_APP=""
+CL_BIN=""
+
+claude_dirs() {
+  CL_DATA="$CAGE_MOUNT/Profiles/Claude/app-data"
+  CL_CONFIG="$CAGE_MOUNT/Profiles/Claude/claude-config"
+  CL_TMP="$CAGE_MOUNT/Profiles/Claude/tmp"
+  CL_TOKEN="$CAGE_MOUNT/Profiles/Claude/oauth-token"
+}
+
+find_claude_app() {
+  local candidate id exe
+  CL_APP=""
+  for candidate in \
+    "$CAGE_MOUNT/Applications/Claude.app" \
+    "/Applications/Claude.app" \
+    "$HOME/Applications/Claude.app"; do
+    if [ -d "$candidate" ]; then
+      CL_APP="$candidate"
+      break
+    fi
+  done
+  [ -n "$CL_APP" ] || die "没找到 Claude 应用。请先从 claude.ai/download 下载安装。"
+
+  id=$(defaults read "$CL_APP/Contents/Info" CFBundleIdentifier 2>/dev/null)
+  [ "$id" = "$CL_BUNDLE_ID" ] \
+    || die "不认识这个版本的 Claude 应用（标识：${id:-读不到}），不确定它会把数据写到哪，所以没有打开。"
+  app_is_sandboxed "$CL_APP" \
+    && die "这个 Claude 是沙盒版（通常来自 App Store），系统把它的数据固定放在保险箱外面。请改装 claude.ai/download 的版本。"
+
+  exe=$(defaults read "$CL_APP/Contents/Info" CFBundleExecutable 2>/dev/null)
+  CL_BIN="$CL_APP/Contents/MacOS/$exe"
+  if [ -z "$exe" ] || [ ! -x "$CL_BIN" ]; then
+    die "Claude 应用不完整，找不到可执行文件。请重新安装。"
+  fi
+}
+
+# 列出保险箱外面现存的 Claude 登录信息和记录（每行一个路径）。
+# 只列含登录信息或对话内容的；设置、插件、技能这些不动。
+outside_claude_items() {
+  local p
+  for p in \
+    "$HOME/Library/Application Support/Claude" \
+    "$HOME/Claude" \
+    "$HOME/.claude.json" \
+    "$HOME/.claude/.credentials.json" \
+    "$HOME/.claude/projects" \
+    "$HOME/.claude/history.jsonl" \
+    "$HOME/.claude/file-history" \
+    "$HOME/.claude/paste-cache" \
+    "$HOME/.claude/shell-snapshots" \
+    "$HOME/.claude/plans" \
+    "$HOME/.claude/tasks" \
+    "$HOME/.claude/todos" \
+    "$HOME/.claude/uploads" \
+    "$HOME/.claude/debug"; do
+    [ -e "$p" ] && printf '%s\n' "$p"
+  done
+  return 0
+}
+
+claude_running() {
+  pgrep -f "Claude.app/Contents/MacOS/" >/dev/null 2>&1
+}
+
+claude_caged_running() {
+  ps -x -o command= 2>/dev/null | grep -F -- "--user-data-dir=$CL_DATA" | grep -v "grep -F" | grep -q .
+}
+
+# 启动 Claude 桌面应用，数据写进保险箱。
+# 返回：0 已确认；3 没检测到数据写进保险箱；4 它仍在往保险箱外的默认位置写
+CL_OUTSIDE=""
+launch_claude() {
+  claude_dirs
+  mkdir -p "$CL_DATA" "$CL_CONFIG" "$CL_TMP" || die "无法在保险箱里创建 Claude 的数据文件夹。"
+
+  local stamp="${TMPDIR:-/tmp}/cage-claude-stamp.$$"
+  : > "$stamp"
+  sleep 1
+
+  # 直接启动可执行文件，不经过 open，避免被转交给已经开着的普通 Claude。
+  # 不能传别的参数：正式版对命令行参数有限制，多余的参数会让它拒绝启动。
+  env -u LC_ALL -u CLAUDE_USER_DATA_DIR PATH="$ORIG_PATH" \
+    CLAUDE_CONFIG_DIR="$CL_CONFIG" CLAUDE_CODE_TMPDIR="$CL_TMP" \
+    nohup "$CL_BIN" "--user-data-dir=$CL_DATA" >/dev/null 2>&1 &
+
+  local i=0 hit="" ticks="${CAGE_VERIFY_TICKS:-20}"
+  CL_OUTSIDE=""
+  while [ "$i" -lt "$ticks" ]; do
+    sleep 0.5
+    CL_OUTSIDE=$(outside_touched "$CL_BUNDLE_ID" "Claude" "$stamp" major)
+    [ -n "$CL_OUTSIDE" ] && break
+    i=$((i + 1))
+  done
+  hit=$(find "$CL_DATA" -newer "$stamp" 2>/dev/null | head -n 1)
+  rm -f "$stamp"
+  [ -n "$CL_OUTSIDE" ] && return 4
+  [ -n "$hit" ] || return 3
+  return 0
+}
+
+CL_FAIL_MSG="Claude 打开了，但它没有把数据写进保险箱，这个版本可能不再支持改存位置。请先不要登录，直接退出，改用“保险箱浏览器”打开 claude.ai。"
+CL_LOGOUT_HINT="Claude Code 的登录令牌存在系统钥匙串里，封存不了。如果以前在普通终端里登录过 Claude Code，请在那里运行一次 claude /logout。"
+
+cmd_claude_app() {
+  need_macos
+  need_open
+  find_claude_app
+  claude_dirs
+  if claude_caged_running; then
+    say "保险箱版的 Claude 已经开着了。"
+    return 0
+  fi
+  if [ -n "$(outside_claude_items)" ]; then
+    warn "保险箱外面留着 Claude 的登录信息或记录（以前用普通方式打开时留下的），机主能看到。"
+    warn "退出 Claude 后运行 cage claude-seal 可以把它们封存进保险箱。"
+  fi
+  say "正在打开 Claude，并确认它把数据写进保险箱…"
+  launch_claude
+  case $? in
+    0)
+      say "Claude 已打开。这个窗口的登录信息和本地会话记录存在保险箱里：$CAGE_MOUNT/Profiles/Claude"
+      say "提醒：用普通方式（访达、程序坞）打开的 Claude 不在保险箱里。"
+      ;;
+    4) die "$CL_FAIL_MSG${NL}它写到了：$CL_OUTSIDE" ;;
+    *) die "$CL_FAIL_MSG" ;;
+  esac
+}
+
+cmd_claude_seal() {
+  need_macos
+  need_open
+  if [ -z "$(outside_claude_items)" ]; then
+    say "保险箱外面没有 Claude 的登录信息或记录。"
+    return 0
+  fi
+  claude_running && die "请先完全退出 Claude（Command+Q），再运行一次。"
+  local dest
+  if dest=$(seal_items "Claude" "$(outside_claude_items)"); then
+    say "已封存到：$dest"
+    say "外面的那份已删除。普通方式打开的 Claude 会变成未登录。"
+    say "$CL_LOGOUT_HINT"
+  else
+    die "有些内容没能搬进保险箱，仍留在外面。已搬的在：$dest"
+  fi
+}
+
+# 在保险箱里运行 Claude Code 命令行：会话记录、输入历史、临时文件都存进保险箱。
+# 登录令牌默认仍在系统钥匙串里；用 cage claude-token 存过令牌的话，就用保险箱里的那个。
+cmd_claude() {
+  need_macos
+  need_open
+  claude_dirs
+  mkdir -p "$CL_CONFIG" "$CL_TMP" || die "无法在保险箱里创建 Claude Code 的数据文件夹。"
+  PATH="$ORIG_PATH"
+  command -v claude >/dev/null 2>&1 || die "没找到 claude 命令，请先安装 Claude Code。"
+  if [ -s "$CL_TOKEN" ]; then
+    CLAUDE_CODE_OAUTH_TOKEN=$(cat "$CL_TOKEN")
+    export CLAUDE_CODE_OAUTH_TOKEN
+  fi
+  CLAUDE_CONFIG_DIR="$CL_CONFIG" CLAUDE_CODE_TMPDIR="$CL_TMP" exec claude "$@"
+}
+
+# 把 claude setup-token 生成的长期令牌存进保险箱，之后 cage claude 用它登录，不经过钥匙串
+cmd_claude_token() {
+  need_macos
+  need_open
+  claude_dirs
+  if [ "${1:-}" = "--remove" ]; then
+    rm -f "$CL_TOKEN"
+    say "已删除保险箱里的 Claude Code 令牌。"
+    return 0
+  fi
+  say "先在终端运行 claude setup-token 生成一个长期令牌，再把它粘贴到这里。"
+  say "粘贴时屏幕上不显示字符，粘贴后按回车。"
+  printf '令牌：'
+  local token=""
+  IFS= read -rs token
+  printf '\n'
+  [ -n "$token" ] || die "没有输入令牌，已取消。"
+  mkdir -p "$(dirname "$CL_TOKEN")" || die "无法在保险箱里创建文件夹。"
+  ( umask 077 && printf '%s' "$token" > "$CL_TOKEN" ) || die "保存失败。"
+  say "已保存在保险箱里。之后用 cage claude 运行 Claude Code 就不需要钥匙串里的登录了。"
+  say "注意：用这种令牌登录时，Claude Code 的远程控制和 claude.ai 连接器不可用。"
 }
 
 # ----------------------------------------------------------------- gui
@@ -1120,11 +1342,51 @@ gui_run() {
   id=$(defaults read "$app/Contents/Info" CFBundleIdentifier 2>/dev/null)
   case "$id" in
     "$CG_BUNDLE_ID")   gui_chatgpt; return 0 ;;
+    "$CL_BUNDLE_ID")   gui_claude; return 0 ;;
     com.google.Chrome) cmd_browser >/dev/null; return 0 ;;
   esac
   run_app_caged "$app"
   rc=$?
   gui_alert "$(run_report "$rc")"
+  return 0
+}
+
+gui_claude() {
+  find_claude_app
+  claude_dirs
+  if claude_caged_running; then
+    gui_alert "保险箱版的 Claude 已经开着了。"
+    return 0
+  fi
+
+  local pick dest
+  if [ -n "$(outside_claude_items)" ]; then
+    pick=$(gui_buttons "保险箱外面留着 Claude 的登录信息或记录，是以前用普通方式打开时留下的，机主能看到。${NL}${NL}“封存进保险箱”：把它们搬进保险箱的 Documents 留档，并从外面删掉。之后普通方式打开的 Claude 会变成未登录。设置、插件和技能不会动。" "取消|先不管|封存进保险箱" "封存进保险箱") || return 0
+    if [ "$pick" = "封存进保险箱" ]; then
+      if claude_running; then
+        gui_alert "请先完全退出 Claude（按 Command+Q），再来一次。"
+        return 0
+      fi
+      if dest=$(seal_items "Claude" "$(outside_claude_items)"); then
+        gui_alert "已封存，外面的那份已删除。${NL}${NL}存放位置：$dest${NL}${NL}$CL_LOGOUT_HINT"
+      else
+        gui_alert "有些内容没能搬进保险箱，仍留在外面。请运行体检查看还剩什么。"
+      fi
+    fi
+  fi
+
+  local first=0
+  [ -n "$(ls -A "$CL_DATA" 2>/dev/null)" ] || first=1
+  launch_claude
+  case $? in
+    0)
+      if [ "$first" -eq 1 ]; then
+        gui_alert "Claude 已打开，这个窗口的登录信息和本地会话记录都存在保险箱里。${NL}${NL}· 第一次需要重新登录。登录前请先退出其他 Claude 窗口，否则登录可能跳到别的窗口去。${NL}· 以后都从 Cage 的“更多…”里打开。用访达或程序坞直接打开的 Claude 不在保险箱里；Claude 自动更新后重开的那一次也不在，请退出后再从 Cage 打开。${NL}· 请在 Claude 的 设置 → 桌面应用 → 存储文件夹 里，把位置改到保险箱里。${NL}· 聊天记录存在 Anthropic 的服务器上，能登录这个账号的人都看得到，保险箱管不了。${NL}· 让 Claude 处理的项目文件夹也要建在保险箱里。"
+      fi
+      ;;
+    4) gui_alert "$CL_FAIL_MSG${NL}${NL}它写到了：${NL}$CL_OUTSIDE" ;;
+    *) gui_alert "$CL_FAIL_MSG" ;;
+  esac
   return 0
 }
 
@@ -1171,9 +1433,10 @@ gui_menu() {
     上锁)       gui_lock ;;
     打开文件夹) open "$CAGE_MOUNT" ;;
     *)
-      pick=$(gui_list "还要做什么？" "打开 ChatGPT 桌面应用（含 Codex）|打开保险箱里的其他应用|用保险箱浏览器打开 ChatGPT|自动上锁设置|修改密码|给这台电脑体检") || return 0
+      pick=$(gui_list "还要做什么？" "打开 ChatGPT 桌面应用（含 Codex）|打开 Claude 桌面应用|打开保险箱里的其他应用|用保险箱浏览器打开 ChatGPT|自动上锁设置|修改密码|给这台电脑体检") || return 0
       case "$pick" in
         打开保险箱里的其他应用) gui_run ;;
+        打开\ Claude\ 桌面应用) gui_claude ;;
         打开\ ChatGPT\ 桌面应用*) gui_chatgpt ;;
         用保险箱浏览器*) cmd_browser >/dev/null ;;
         自动上锁设置)    gui_autolock ;;
@@ -1286,7 +1549,7 @@ cmd_gui_drop() {
   [ -n "$bad" ] && msg="$msg${NL}${NL}下面这些没有处理成功，原处的文件没有动或没删掉，请检查：$bad"
   msg="$msg${NL}${NL}文件在保险箱的 Documents 里，应用在 Applications 里。"
   if [ "$apps" -gt 0 ]; then
-    msg="$msg${NL}${NL}注意：搬进来的只是应用本身。应用的登录状态和使用记录不存在应用里面，仍然留在保险箱外面，机主看得到。${NL}${NL}请从“更多…”里打开它们：ChatGPT 用“打开 ChatGPT 桌面应用”，其他用“打开保险箱里的其他应用”。Cage 会试着让应用把数据存进保险箱，并告诉你成没成功。"
+    msg="$msg${NL}${NL}注意：搬进来的只是应用本身。应用的登录状态和使用记录不存在应用里面，仍然留在保险箱外面，机主看得到。${NL}${NL}请从“更多…”里打开它们：ChatGPT 和 Claude 各有专门的一项，其他用“打开保险箱里的其他应用”。Cage 会试着让应用把数据存进保险箱，并告诉你成没成功。"
   fi
   gui_alert "$msg"
 }
@@ -1295,7 +1558,7 @@ cmd_gui_drop() {
 
 cmd_help() {
   cat <<EOF
-cage $VERSION — 只有你自己知道密码的加密保险箱
+Mac Mini Client Cage $VERSION — 只有你自己知道密码的加密保险箱
 
 图形界面
   cage gui                弹出对话框：没建就引导创建，锁着就问密码，开着就给菜单
@@ -1309,6 +1572,10 @@ cage $VERSION — 只有你自己知道密码的加密保险箱
   cage chatgpt            打开 ChatGPT 桌面应用（含 Codex），登录和记录存进保险箱
   cage codex [参数…]      运行 Codex 命令行，登录和会话记录存进保险箱
   cage chatgpt-seal       把保险箱外面残留的 ChatGPT / Codex 登录和记录封存进保险箱
+  cage claude-app         打开 Claude 桌面应用，登录和本地会话记录存进保险箱
+  cage claude [参数…]     运行 Claude Code 命令行，会话记录存进保险箱
+  cage claude-token       把 claude setup-token 的令牌存进保险箱（--remove 删除）
+  cage claude-seal        把保险箱外面残留的 Claude 登录和记录封存进保险箱
   cage status             查看当前状态
 
 第一次使用
@@ -1343,6 +1610,10 @@ main() {
     chatgpt)  cmd_chatgpt ;;
     chatgpt-seal) cmd_chatgpt_seal ;;
     codex)    cmd_codex "$@" ;;
+    claude-app)   cmd_claude_app ;;
+    claude)       cmd_claude "$@" ;;
+    claude-token) cmd_claude_token "$@" ;;
+    claude-seal)  cmd_claude_seal ;;
     adopt)    cmd_adopt "$@" ;;
     release)  cmd_release "$@" ;;
     autolock) cmd_autolock "$@" ;;
