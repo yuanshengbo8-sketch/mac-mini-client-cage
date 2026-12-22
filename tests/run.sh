@@ -23,13 +23,19 @@ stub hdiutil <<EOF
 #!/bin/bash
 STATE="$STATE"
 echo "hdiutil \$*" >> "\$STATE/calls"
+has() { case " \$ARGS " in *" \$1 "*) return 0;; esac; return 1; }
+ARGS="\$*"
 case "\$1" in
   create)
+    if has -stdinpass; then cat > "\$STATE/password"; fi
     for last; do :; done
     mkdir -p "\$last"
     ;;
   attach)
     [ -f "\$STATE/wrong-password" ] && exit 1
+    if has -stdinpass; then
+      [ "\$(cat)" = "\$(cat "\$STATE/password")" ] || exit 1
+    fi
     mp=""
     while [ "\$#" -gt 0 ]; do
       [ "\$1" = "-mountpoint" ] && mp="\$2"
@@ -48,7 +54,14 @@ case "\$1" in
     rm -rf "\$mp"; mkdir -p "\$mp"
     rm -f "\$STATE/mounted"
     ;;
-  chpass) ;;
+  chpass)
+    if has -oldstdinpass; then
+      IFS= read -r -d '' old
+      IFS= read -r -d '' new
+      [ "\$old" = "\$(cat "\$STATE/password")" ] || exit 1
+      printf '%s' "\$new" > "\$STATE/password"
+    fi
+    ;;
 esac
 exit 0
 EOF
@@ -67,10 +80,29 @@ EOF
 
 stub ditto <<'EOF'
 #!/bin/bash
-mkdir -p "$2" && cp -R "$1/." "$2/"
+if [ -d "$1" ]; then
+  mkdir -p "$2" && cp -R "$1/." "$2/"
+else
+  cp "$1" "$2"
+fi
 EOF
 
-for name in open osascript launchctl; do
+# 假的对话框：每调用一次，从 answers 里取走一行当作用户的回答。
+# 一行 CANCEL 表示用户点了取消；没有回答可取时也当作取消，避免死循环。
+stub osascript <<EOF
+#!/bin/bash
+STATE="$STATE"
+n=0
+for a; do n=\$((n + 1)); done
+echo "dialog \$*" | tr '\n' ' ' >> "\$STATE/dialogs"; echo >> "\$STATE/dialogs"
+[ -s "\$STATE/answers" ] || exit 1
+line=\$(head -n 1 "\$STATE/answers")
+tail -n +2 "\$STATE/answers" > "\$STATE/answers.tmp"; mv "\$STATE/answers.tmp" "\$STATE/answers"
+[ "\$line" = "CANCEL" ] && exit 1
+printf '%s\n' "\$line"
+EOF
+
+for name in open launchctl; do
   stub "$name" <<EOF
 #!/bin/bash
 echo "$name \$*" >> "$STATE/calls"
@@ -204,6 +236,117 @@ refute "输错确认词时取消" sh -c "echo yes | '$CAGE' destroy"
 check  "取消后映像还在" test -d "$HOME/Cage.sparsebundle"
 check  "输入 DELETE 后删除" sh -c "echo DELETE | '$CAGE' destroy"
 refute "映像已删除" test -e "$HOME/Cage.sparsebundle"
+
+answers() { printf '%s\n' "$@" > "$STATE/answers"; : > "$STATE/dialogs"; }
+dialog_has() { grep -qF "$1" "$STATE/dialogs"; }
+left() { [ ! -s "$STATE/answers" ]; }
+
+echo "== 图形界面：第一次设置 =="
+answers "CANCEL"
+"$CAGE" gui
+refute "说明页点取消就不创建" test -e "$HOME/Cage.sparsebundle"
+answers "开始设置" "short" "好" "correct horse" "different one" "好" "correct horse" "correct horse" "好"
+check  "设置流程走完" "$CAGE" gui
+check  "太短的密码被挡回" dialog_has "密码太短"
+check  "两次不一致被挡回" dialog_has "两次输入的不一样"
+check  "对话框的回答都用完了" left
+check  "映像已创建" test -d "$HOME/Cage.sparsebundle"
+check  "创建时密码走的是标准输入" grep -q -- "create .*-stdinpass" "$STATE/calls"
+check  "密码没有出现在任何命令行参数里" sh -c "! grep -q 'correct horse' '$STATE/calls'"
+check  "密码没有写进配置文件" sh -c "! grep -rq 'correct horse' '$HOME/.config' '$HOME/Library' 2>/dev/null"
+check  "设置完是打开状态" test -f "$STATE/mounted"
+check  "建好了 Documents" test -d "$HOME/Cage/Documents"
+
+echo "== 图形界面：上锁和解锁 =="
+answers "上锁" "好"
+check  "菜单里点上锁" "$CAGE" gui
+refute "已上锁" test -f "$STATE/mounted"
+answers "wrong password" "再试一次" "correct horse"
+check  "输错一次再输对" "$CAGE" gui
+check  "提示了密码不对" dialog_has "密码不对"
+check  "已打开" test -f "$STATE/mounted"
+"$CAGE" close >/dev/null
+answers "wrong password" "CANCEL"
+"$CAGE" gui
+refute "输错后取消，保持上锁" test -f "$STATE/mounted"
+answers "CANCEL"
+"$CAGE" gui
+refute "密码框点取消，保持上锁" test -f "$STATE/mounted"
+
+echo "== 图形界面：占用时上锁 =="
+answers "correct horse"; "$CAGE" gui
+touch "$STATE/busy"
+answers "上锁" "CANCEL"
+"$CAGE" gui
+check  "被占用时取消强制，仍然打开" test -f "$STATE/mounted"
+answers "上锁" "强制上锁" "好"
+check  "选择强制上锁" "$CAGE" gui
+refute "强制后已上锁" test -f "$STATE/mounted"
+rm "$STATE/busy"
+
+echo "== 图形界面：拖放 =="
+mkdir -p "$HOME/Desktop/项目 A/sub" "$HOME/Desktop/Tool.app/Contents"
+echo one > "$HOME/Desktop/项目 A/sub/1.txt"
+echo two > "$HOME/Desktop/报告.txt"
+echo three > "$HOME/Desktop/keep.txt"
+answers "correct horse" "搬进去" "好"
+check  "锁着时拖放：先问密码再搬" "$CAGE" gui-drop "$HOME/Desktop/项目 A" "$HOME/Desktop/报告.txt" "$HOME/Desktop/Tool.app"
+check  "文件夹进了 Documents" test -f "$HOME/Cage/Documents/项目 A/sub/1.txt"
+check  "文件进了 Documents" test -f "$HOME/Cage/Documents/报告.txt"
+check  "应用进了 Applications" test -d "$HOME/Cage/Applications/Tool.app/Contents"
+refute "原处的文件夹已删除" test -e "$HOME/Desktop/项目 A"
+refute "原处的文件已删除" test -e "$HOME/Desktop/报告.txt"
+check  "提示了 3 个" dialog_has "已放进保险箱：3 个"
+answers "只复制" "好"
+check  "只复制" "$CAGE" gui-drop "$HOME/Desktop/keep.txt"
+check  "复制进去了" test -f "$HOME/Cage/Documents/keep.txt"
+check  "原件保留" test -f "$HOME/Desktop/keep.txt"
+answers "搬进去" "好"
+"$CAGE" gui-drop "$HOME/Desktop/keep.txt"
+check  "重名时加编号，不覆盖" test -f "$HOME/Cage/Documents/keep 2.txt"
+check  "先放进去的那份还在" test -f "$HOME/Cage/Documents/keep.txt"
+echo four > "$HOME/Desktop/no.txt"
+answers "CANCEL"
+"$CAGE" gui-drop "$HOME/Desktop/no.txt"
+check  "点取消时原件不动" test -f "$HOME/Desktop/no.txt"
+refute "点取消时不放进去" test -e "$HOME/Cage/Documents/no.txt"
+answers "搬进去" "好"
+"$CAGE" gui-drop "$HOME" "$HOME/Cage/Documents/keep.txt" "$HOME/Cage.sparsebundle" "$HOME/does-not-exist"
+check  "拒绝搬整个主目录" test -d "$HOME/Desktop"
+check  "保险箱里的文件不会被搬没" test -f "$HOME/Cage/Documents/keep.txt"
+check  "拒绝搬保险箱文件本身" test -d "$HOME/Cage.sparsebundle"
+check  "如实报告 0 个成功" dialog_has "已放进保险箱：0 个"
+check  "列出没处理成功的" dialog_has "没有处理成功"
+
+echo "== 图形界面：更多 =="
+answers "更多…" "自动上锁设置" "30 分钟" "好"
+check  "设置自动上锁 30 分钟" "$CAGE" gui
+check  "配置已保存" grep -q "CAGE_IDLE_MIN=30" "$HOME/.config/cage/config"
+answers "更多…" "自动上锁设置" "关闭" "好"
+"$CAGE" gui
+refute "关闭后定时任务已删除" test -f "$HOME/Library/LaunchAgents/com.cage.autolock.plist"
+answers "更多…" "修改密码" "上锁并继续" "not the password" "brand new pass" "brand new pass" "好"
+"$CAGE" gui
+check  "旧密码输错时提示没改成" dialog_has "没有改成"
+answers "brand new pass" "CANCEL"
+"$CAGE" gui
+refute "旧密码输错后新密码不生效" test -f "$STATE/mounted"
+answers "correct horse" "更多…" "修改密码" "上锁并继续" "correct horse" "brand new pass" "brand new pass" "好"
+"$CAGE" gui; "$CAGE" gui
+check  "改密码成功" dialog_has "密码已修改"
+answers "correct horse" "CANCEL"
+"$CAGE" gui
+refute "旧密码打不开了" test -f "$STATE/mounted"
+answers "brand new pass"
+"$CAGE" gui
+check  "新密码能打开" test -f "$STATE/mounted"
+check  "新旧密码都没出现在命令行参数里" sh -c "! grep -qE 'correct horse|brand new pass' '$STATE/calls'"
+answers "更多…" "给这台电脑体检"
+check  "体检能跑完" "$CAGE" gui
+answers "更多…" "CANCEL"
+check  "更多里点取消" "$CAGE" gui
+check  "之后仍是打开状态" test -f "$STATE/mounted"
+"$CAGE" close >/dev/null
 
 echo
 echo "通过 $PASS 项，失败 $FAIL 项"

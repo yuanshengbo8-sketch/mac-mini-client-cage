@@ -7,7 +7,11 @@
 
 set -u
 PATH="/usr/bin:/bin:/usr/sbin:/sbin"
-VERSION="0.1.0"
+VERSION="0.2.0"
+export LC_ALL="en_US.UTF-8"
+CAGE_GUI=0
+GUI_TITLE="Cage 保险箱"
+NL=$'\n'
 
 CONFIG_DIR="$HOME/.config/cage"
 CONFIG_FILE="$CONFIG_DIR/config"
@@ -24,7 +28,11 @@ CAGE_IDLE_MIN=0
 
 say()  { printf '%s\n' "$*"; }
 warn() { printf '注意：%s\n' "$*" >&2; }
-die()  { printf '错误：%s\n' "$*" >&2; exit 1; }
+die() {
+  printf '错误：%s\n' "$*" >&2
+  [ "$CAGE_GUI" -eq 1 ] && gui_alert "$*"
+  exit 1
+}
 
 need_macos() {
   [ "$(uname -s)" = "Darwin" ] || die "这个工具只能在 macOS 上运行。"
@@ -101,7 +109,7 @@ cmd_init() {
   say "保险箱已创建，现在打开它（需要再输入一次密码）。"
   cmd_open --quiet || die "创建成功，但打开失败。请运行：cage open"
 
-  mkdir -p "$CAGE_MOUNT/Applications" "$CAGE_MOUNT/Documents" "$CAGE_MOUNT/Profiles"
+  make_folders
   say ""
   say "完成。保险箱在：$CAGE_MOUNT"
   say "  Applications  放你自己装的应用"
@@ -112,6 +120,33 @@ cmd_init() {
 }
 
 # ---------------------------------------------------------------- open
+
+make_folders() {
+  mkdir -p "$CAGE_MOUNT/Applications" "$CAGE_MOUNT/Documents" "$CAGE_MOUNT/Profiles"
+}
+
+# 挂载映像。$1 = tty（hdiutil 自己在终端里问密码）或 stdin（从标准输入读密码）
+# 返回：0 成功，1 密码不对或映像损坏，2 挂载点被占用
+attach_image() {
+  local mode="$1" rc=0
+  mkdir -p "$CAGE_MOUNT" || return 2
+  chmod 700 "$CAGE_MOUNT"
+  [ -z "$(ls -A "$CAGE_MOUNT" 2>/dev/null)" ] || return 2
+  if [ "$mode" = "stdin" ]; then
+    hdiutil attach "$CAGE_IMAGE" -stdinpass -mountpoint "$CAGE_MOUNT" -owners on -nobrowse >/dev/null 2>&1 || rc=1
+  else
+    hdiutil attach "$CAGE_IMAGE" -mountpoint "$CAGE_MOUNT" -owners on -nobrowse || rc=1
+  fi
+  if [ "$rc" -ne 0 ]; then
+    rmdir "$CAGE_MOUNT" 2>/dev/null
+    return 1
+  fi
+  # 只有本用户能进这个目录
+  chmod 700 "$CAGE_MOUNT" 2>/dev/null
+  return 0
+}
+
+MOUNT_BUSY_MSG="里有东西，保险箱没法挂在这里。请先把里面的文件挪走。"
 
 cmd_open() {
   need_macos
@@ -124,17 +159,12 @@ cmd_open() {
   fi
   [ -e "$CAGE_IMAGE" ] || die "还没有保险箱。先运行：cage init"
 
-  mkdir -p "$CAGE_MOUNT" || die "无法创建 $CAGE_MOUNT"
-  chmod 700 "$CAGE_MOUNT"
-  [ -z "$(ls -A "$CAGE_MOUNT" 2>/dev/null)" ] \
-    || die "$CAGE_MOUNT 里有东西，保险箱没法挂在这里。请先把里面的文件挪走。"
-
-  if ! hdiutil attach "$CAGE_IMAGE" -mountpoint "$CAGE_MOUNT" -owners on -nobrowse; then
-    rmdir "$CAGE_MOUNT" 2>/dev/null
-    die "打开失败（密码不对，或者映像损坏）。"
-  fi
-  # 只有本用户能进这个目录
-  chmod 700 "$CAGE_MOUNT" 2>/dev/null
+  attach_image tty
+  case $? in
+    0) : ;;
+    2) die "$CAGE_MOUNT $MOUNT_BUSY_MSG" ;;
+    *) die "打开失败（密码不对，或者映像损坏）。" ;;
+  esac
 
   if [ "$quiet" -eq 0 ]; then
     say "保险箱已打开：$CAGE_MOUNT"
@@ -145,21 +175,14 @@ cmd_open() {
 
 # --------------------------------------------------------------- close
 
-cmd_close() {
-  need_macos
-  local force=0
-  [ "${1:-}" = "--force" ] && force=1
-
-  if ! is_mounted; then
-    say "保险箱已经是锁着的。"
-    return 0
-  fi
+# 上锁。$1 = 1 表示强制。返回：0 成功，1 有程序占用，2 强制也失败
+do_close() {
+  local force="$1" pids
+  is_mounted || return 0
 
   # 先请正在用保险箱的程序退出
-  local pids
   pids=$(cage_pids)
   if [ -n "$pids" ]; then
-    say "正在关闭保险箱里运行的程序…"
     # shellcheck disable=SC2086
     kill -TERM $pids 2>/dev/null
     local i=0
@@ -175,14 +198,31 @@ cmd_close() {
     pids=$(cage_pids)
     # shellcheck disable=SC2086
     [ -n "$pids" ] && kill -KILL $pids 2>/dev/null
-    hdiutil detach "$CAGE_MOUNT" -force >/dev/null 2>&1 \
-      || die "强制上锁也失败了。请重启电脑，重启后保险箱一定是锁着的。"
+    hdiutil detach "$CAGE_MOUNT" -force >/dev/null 2>&1 || return 2
   else
-    die "还有程序在用保险箱里的文件，没能上锁。关掉它们再试，或者运行：cage close --force"
+    return 1
   fi
-
   rmdir "$CAGE_MOUNT" 2>/dev/null
-  say "保险箱已上锁。"
+  return 0
+}
+
+FORCE_FAIL_MSG="强制上锁也失败了。请重启电脑，重启后保险箱一定是锁着的。"
+
+cmd_close() {
+  need_macos
+  local force=0
+  [ "${1:-}" = "--force" ] && force=1
+
+  if ! is_mounted; then
+    say "保险箱已经是锁着的。"
+    return 0
+  fi
+  do_close "$force"
+  case $? in
+    0) say "保险箱已上锁。" ;;
+    1) die "还有程序在用保险箱里的文件，没能上锁。关掉它们再试，或者运行：cage close --force" ;;
+    *) die "$FORCE_FAIL_MSG" ;;
+  esac
 }
 
 # -------------------------------------------------------------- status
@@ -535,11 +575,293 @@ cmd_destroy() {
   say "保险箱已删除。"
 }
 
+# ----------------------------------------------------------------- gui
+# 图形界面：所有对话框都由 osascript 弹出。
+# 密码从对话框读进 shell 变量，再经管道交给 hdiutil，不出现在命令行参数里，也不落盘。
+
+# 按钮对话框。$1 文字，$2 用 | 分隔的按钮（第一个是取消键），$3 默认按钮
+# 输出被点的按钮；点取消时返回非 0
+gui_buttons() {
+  osascript \
+    -e 'on run argv' \
+    -e 'set AppleScript'"'"'s text item delimiters to "|"' \
+    -e 'set btns to text items of (item 2 of argv)' \
+    -e 'activate' \
+    -e 'set r to display dialog (item 1 of argv) buttons btns default button (item 3 of argv) cancel button (item 1 of btns) with title (item 4 of argv)' \
+    -e 'return button returned of r' \
+    -e 'end run' \
+    "$1" "$2" "$3" "$GUI_TITLE" 2>/dev/null
+}
+
+# 没有取消键的按钮对话框。$1 文字，$2 按钮，$3 默认按钮
+gui_choice() {
+  osascript \
+    -e 'on run argv' \
+    -e 'set AppleScript'"'"'s text item delimiters to "|"' \
+    -e 'set btns to text items of (item 2 of argv)' \
+    -e 'activate' \
+    -e 'set r to display dialog (item 1 of argv) buttons btns default button (item 3 of argv) with title (item 4 of argv)' \
+    -e 'return button returned of r' \
+    -e 'end run' \
+    "$1" "$2" "$3" "$GUI_TITLE" 2>/dev/null
+}
+
+gui_alert() {
+  gui_choice "$1" "好" "好" >/dev/null
+}
+
+# 密码框。$1 提示文字。输出密码；点取消时返回非 0
+gui_password() {
+  osascript \
+    -e 'on run argv' \
+    -e 'activate' \
+    -e 'set r to display dialog (item 1 of argv) default answer "" with hidden answer buttons {item 2 of argv, item 3 of argv} default button 2 cancel button 1 with title (item 4 of argv)' \
+    -e 'return text returned of r' \
+    -e 'end run' \
+    "$1" "取消" "确定" "$GUI_TITLE" 2>/dev/null
+}
+
+# 列表选择。$1 提示文字，$2 用 | 分隔的选项。输出选中的一项；取消时返回非 0
+gui_list() {
+  osascript \
+    -e 'on run argv' \
+    -e 'set AppleScript'"'"'s text item delimiters to "|"' \
+    -e 'set opts to text items of (item 2 of argv)' \
+    -e 'activate' \
+    -e 'set r to choose from list opts with prompt (item 1 of argv) with title (item 3 of argv)' \
+    -e 'if r is false then error number -128' \
+    -e 'return item 1 of r' \
+    -e 'end run' \
+    "$1" "$2" "$GUI_TITLE" 2>/dev/null
+}
+
+# 让用户设一个新密码（输两次）。输出密码；取消时返回非 0
+gui_new_password() {
+  local pw pw2
+  while :; do
+    pw=$(gui_password "$1（至少 8 位）：") || return 1
+    if [ "${#pw}" -lt 8 ]; then
+      gui_alert "密码太短，至少要 8 位。"
+      continue
+    fi
+    pw2=$(gui_password "再输入一次，确认没有打错：") || return 1
+    if [ "$pw" = "$pw2" ]; then
+      printf '%s' "$pw"
+      return 0
+    fi
+    gui_alert "两次输入的不一样，请重新设置。"
+  done
+}
+
+gui_setup() {
+  local text="第一次使用，需要创建保险箱并设置密码。${NL}${NL}请记住三件事：${NL}1. 密码只有你自己知道。忘了就永远打不开，没有人能帮你找回。${NL}2. 不要把密码告诉任何人，包括机主和客服。${NL}3. 不要把密码存在这台电脑上。"
+  gui_buttons "$text" "取消|开始设置" "开始设置" >/dev/null || return 1
+
+  local pw
+  pw=$(gui_new_password "设置保险箱密码") || return 1
+
+  printf '%s' "$pw" | hdiutil create -type SPARSEBUNDLE -fs APFS -volname Cage \
+    -size 50g -encryption AES-256 -stdinpass "$CAGE_IMAGE" >/dev/null 2>&1 \
+    || die "创建保险箱失败。"
+  save_config
+
+  printf '%s' "$pw" | attach_image stdin
+  case $? in
+    0) : ;;
+    2) die "$CAGE_MOUNT $MOUNT_BUSY_MSG" ;;
+    *) die "保险箱已创建，但没能打开。请再双击一次 Cage。" ;;
+  esac
+  make_folders
+  gui_alert "保险箱建好了，现在是打开状态。${NL}${NL}· 把文件或应用拖到 Cage 图标上，就会搬进保险箱。${NL}· 用完双击 Cage，点“上锁”。"
+  return 0
+}
+
+# 问密码并打开。成功返回 0；用户取消返回 1
+gui_unlock() {
+  local pw rc
+  while :; do
+    pw=$(gui_password "输入保险箱密码：") || return 1
+    printf '%s' "$pw" | attach_image stdin
+    rc=$?
+    [ "$rc" -eq 0 ] && return 0
+    [ "$rc" -eq 2 ] && die "$CAGE_MOUNT $MOUNT_BUSY_MSG"
+    gui_buttons "密码不对。" "取消|再试一次" "再试一次" >/dev/null || return 1
+  done
+}
+
+gui_lock() {
+  do_close 0
+  case $? in
+    0) gui_alert "保险箱已上锁。"; return 0 ;;
+    1) : ;;
+    *) die "$FORCE_FAIL_MSG" ;;
+  esac
+  gui_buttons "还有程序在用保险箱里的文件。${NL}${NL}强制上锁会直接关掉这些程序，没保存的内容会丢失。" "取消|强制上锁" "取消" >/dev/null || return 1
+  do_close 1 || die "$FORCE_FAIL_MSG"
+  gui_alert "保险箱已上锁。"
+}
+
+gui_autolock() {
+  local now="关闭"
+  [ "$CAGE_IDLE_MIN" -gt 0 ] 2>/dev/null && [ -f "$AGENT_PLIST" ] && now="$CAGE_IDLE_MIN 分钟"
+  local pick
+  pick=$(gui_list "键盘鼠标多久没有操作就自动上锁？${NL}现在的设置：$now${NL}${NL}自动上锁会强行关掉保险箱里正在运行的程序。" "关闭|15 分钟|30 分钟|60 分钟|120 分钟") || return 0
+  case "$pick" in
+    关闭) cmd_autolock off >/dev/null 2>&1 ;;
+    *)    cmd_autolock "${pick%% *}" >/dev/null 2>&1 ;;
+  esac
+  gui_alert "自动上锁已设为：$pick"
+}
+
+gui_passwd() {
+  if is_mounted; then
+    gui_buttons "改密码前需要先上锁。" "取消|上锁并继续" "上锁并继续" >/dev/null || return 0
+    do_close 0 || die "还有程序在用保险箱里的文件，没能上锁。请关掉它们再试。"
+  fi
+  local old new
+  old=$(gui_password "输入现在的密码：") || return 0
+  new=$(gui_new_password "设置新密码") || return 0
+  if printf '%s\0%s\0' "$old" "$new" | hdiutil chpass -oldstdinpass -newstdinpass "$CAGE_IMAGE" >/dev/null 2>&1; then
+    gui_alert "密码已修改。保险箱现在是锁着的，下次用新密码打开。"
+  else
+    gui_alert "没有改成：现在的密码输错了。保险箱现在是锁着的，密码没有变。"
+  fi
+}
+
+gui_audit() {
+  local report="${TMPDIR:-/tmp}/cage-体检结果.txt"
+  CAGE_GUI=0 cmd_audit > "$report" 2>&1
+  open -e "$report"
+}
+
+gui_menu() {
+  local pick
+  pick=$(gui_choice "保险箱现在是打开的。${NL}位置：$CAGE_MOUNT${NL}${NL}把文件或应用拖到 Cage 图标上，就会搬进保险箱。" "更多…|打开文件夹|上锁" "上锁") || return 0
+  case "$pick" in
+    上锁)       gui_lock ;;
+    打开文件夹) open "$CAGE_MOUNT" ;;
+    *)
+      pick=$(gui_list "还要做什么？" "用保险箱浏览器打开 ChatGPT|自动上锁设置|修改密码|给这台电脑体检") || return 0
+      case "$pick" in
+        用保险箱浏览器*) cmd_browser >/dev/null ;;
+        自动上锁设置)    gui_autolock ;;
+        修改密码)        gui_passwd ;;
+        给这台电脑体检)  gui_audit ;;
+      esac
+      ;;
+  esac
+}
+
+cmd_gui() {
+  CAGE_GUI=1
+  need_macos
+  if [ ! -e "$CAGE_IMAGE" ]; then
+    gui_setup || return 0
+    open "$CAGE_MOUNT"
+    return 0
+  fi
+  if ! is_mounted; then
+    gui_unlock || return 0
+    open "$CAGE_MOUNT"
+    return 0
+  fi
+  gui_menu
+}
+
+# 把一个文件或文件夹放进保险箱。$1 路径，$2 = 1 表示放好后删除原件
+# 返回：0 成功，1 跳过或失败
+put_in_cage() {
+  local src="${1%/}" move="$2"
+  case "$src" in
+    /?*) : ;;
+    *) return 1 ;;
+  esac
+  [ -e "$src" ] || return 1
+  [ -L "$src" ] && return 1
+
+  local parent name abs mnt home
+  parent=$(cd "$(dirname "$src")" && pwd -P) || return 1
+  name=$(basename "$src")
+  abs="$parent/$name"
+  mnt=$(cd "$CAGE_MOUNT" && pwd -P) || return 1
+  home=$(cd "$HOME" && pwd -P) || return 1
+
+  # 不处理：已经在保险箱里的、整个主目录、磁盘顶层目录、保险箱文件本身
+  case "$abs" in
+    "$mnt"|"$mnt"/*) return 1 ;;
+  esac
+  [ "$abs" = "$home" ] && return 1
+  [ "$parent" = "/" ] && return 1
+  case "$abs" in
+    "$CAGE_IMAGE"|"$CAGE_IMAGE"/*) return 1 ;;
+  esac
+
+  local folder="Documents"
+  case "$name" in
+    *.app) folder="Applications" ;;
+  esac
+  mkdir -p "$CAGE_MOUNT/$folder" || return 1
+
+  # 重名时在名字后面加编号
+  local stem="$name" ext="" n=2
+  case "$name" in
+    ?*.*) stem="${name%.*}"; ext=".${name##*.}" ;;
+  esac
+  local dest="$CAGE_MOUNT/$folder/$name"
+  while [ -e "$dest" ]; do
+    dest="$CAGE_MOUNT/$folder/$stem $n$ext"
+    n=$((n + 1))
+  done
+
+  if ! ditto "$abs" "$dest"; then
+    rm -rf "$dest"
+    return 1
+  fi
+  if [ "$move" -eq 1 ]; then
+    rm -rf "$abs" || return 1
+  fi
+  return 0
+}
+
+cmd_gui_drop() {
+  CAGE_GUI=1
+  need_macos
+  [ "$#" -gt 0 ] || return 0
+  [ -e "$CAGE_IMAGE" ] || die "还没有保险箱。请先双击打开 Cage，完成设置。"
+  if ! is_mounted; then
+    gui_unlock || return 0
+  fi
+
+  local pick move=0
+  pick=$(gui_buttons "把 $# 个项目放进保险箱？${NL}${NL}“搬进去”：放好后删除原处的那一份，只在保险箱里留一份。${NL}“只复制”：原处的那一份保留，别人仍然看得到。" "取消|只复制|搬进去" "搬进去") || return 0
+  [ "$pick" = "搬进去" ] && move=1
+
+  local src good=0 bad=""
+  for src in "$@"; do
+    if put_in_cage "$src" "$move"; then
+      good=$((good + 1))
+    else
+      bad="$bad${NL}· $(basename "$src")"
+    fi
+  done
+
+  open "$CAGE_MOUNT"
+  local msg="已放进保险箱：$good 个。"
+  [ "$move" -eq 1 ] && msg="$msg原处的已删除。"
+  [ -n "$bad" ] && msg="$msg${NL}${NL}下面这些没有处理成功，原处的文件没有动或没删掉，请检查：$bad"
+  msg="$msg${NL}${NL}文件在保险箱的 Documents 里，应用在 Applications 里。"
+  gui_alert "$msg"
+}
+
 # ---------------------------------------------------------------- help
 
 cmd_help() {
   cat <<EOF
 cage $VERSION — 只有你自己知道密码的加密保险箱
+
+图形界面
+  cage gui                弹出对话框：没建就引导创建，锁着就问密码，开着就给菜单
+  cage gui-drop <路径…>   把文件、文件夹或应用搬进保险箱（桌面应用拖放时调用）
 
 日常使用
   cage open               打开保险箱（输入密码）
@@ -567,6 +889,8 @@ main() {
   local cmd="${1:-help}"
   [ "$#" -gt 0 ] && shift
   case "$cmd" in
+    gui)      cmd_gui ;;
+    gui-drop) cmd_gui_drop "$@" ;;
     init)     cmd_init "$@" ;;
     open)     cmd_open "$@" ;;
     close|lock) cmd_close "$@" ;;

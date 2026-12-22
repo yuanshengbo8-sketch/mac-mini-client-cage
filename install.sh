@@ -1,5 +1,5 @@
 #!/bin/bash
-# 把 cage 安装到当前用户名下，并在桌面放三个双击就能用的快捷方式。
+# 把 cage 安装到当前用户名下，并在桌面生成一个双击就能用的应用。
 # 请用买家自己的 macOS 账号运行，不需要管理员权限。
 
 set -eu
@@ -23,27 +23,20 @@ if ! grep -qF "$LINE" "$PROFILE" 2>/dev/null; then
   echo "已把 $BIN 加进 PATH（新开的终端窗口生效）。"
 fi
 
-make_shortcut() {
-  # $1 文件名  $2 要执行的 cage 子命令
-  local file="$DESKTOP/$1.command"
-  cat > "$file" <<EOF
-#!/bin/bash
-"\$HOME/.local/bin/cage" $2
-echo
-read -n 1 -s -r -p "按任意键关闭这个窗口"
-EOF
-  chmod 755 "$file"
-}
-
+# 桌面应用：用系统自带的 osacompile 在本机现场生成，不需要下载任何东西
+APP_NAME="Cage 保险箱.app"
 if [ -d "$DESKTOP" ]; then
-  make_shortcut "打开保险箱" "open"
-  make_shortcut "锁上保险箱" "close"
-  make_shortcut "保险箱浏览器" "browser"
-  echo "桌面上多了三个快捷方式：打开保险箱、锁上保险箱、保险箱浏览器。"
+  # 清掉旧版本留下的快捷方式
+  rm -f "$DESKTOP/打开保险箱.command" "$DESKTOP/锁上保险箱.command" "$DESKTOP/保险箱浏览器.command"
+  rm -rf "$DESKTOP/$APP_NAME"
+  if osacompile -o "$DESKTOP/$APP_NAME" "$SRC/app/Cage.applescript"; then
+    echo "桌面上多了一个应用：$APP_NAME"
+  else
+    echo "注意：桌面应用没生成成功，仍然可以在终端里用 cage 命令。" >&2
+  fi
 fi
 
 echo
 echo "下一步："
-echo "  1. 新开一个终端窗口"
-echo "  2. 运行 cage audit    看看这台电脑的体检结果"
-echo "  3. 运行 cage init     创建保险箱并设置只有你知道的密码"
+echo "  双击桌面上的“Cage 保险箱”，按提示设置只有你自己知道的密码。"
+echo "  以后把文件或应用拖到这个图标上，就会搬进保险箱；用完双击它，点“上锁”。"
