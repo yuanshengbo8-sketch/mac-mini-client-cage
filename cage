@@ -1,0 +1,588 @@
+#!/bin/bash
+# cage — 只有买家自己知道密码的加密保险箱（macOS）
+#
+# 原理：用 macOS 自带的 hdiutil 建一个 AES-256 加密磁盘映像。
+# 密码由 hdiutil 自己在终端里询问，本脚本从不读取、保存或传输密码。
+# 整个脚本只调用系统自带命令，不联网。
+
+set -u
+PATH="/usr/bin:/bin:/usr/sbin:/sbin"
+VERSION="0.1.0"
+
+CONFIG_DIR="$HOME/.config/cage"
+CONFIG_FILE="$CONFIG_DIR/config"
+AGENT_LABEL="com.cage.autolock"
+AGENT_PLIST="$HOME/Library/LaunchAgents/$AGENT_LABEL.plist"
+
+# 默认值，可在 $CONFIG_FILE 里覆盖
+CAGE_IMAGE="$HOME/Cage.sparsebundle"
+CAGE_MOUNT="$HOME/Cage"
+CAGE_IDLE_MIN=0
+
+# shellcheck disable=SC1090
+[ -f "$CONFIG_FILE" ] && . "$CONFIG_FILE"
+
+say()  { printf '%s\n' "$*"; }
+warn() { printf '注意：%s\n' "$*" >&2; }
+die()  { printf '错误：%s\n' "$*" >&2; exit 1; }
+
+need_macos() {
+  [ "$(uname -s)" = "Darwin" ] || die "这个工具只能在 macOS 上运行。"
+}
+
+is_mounted() {
+  [ -d "$CAGE_MOUNT" ] || return 1
+  if mount | grep -qF " on $CAGE_MOUNT ("; then
+    return 0
+  fi
+  # 备用判断：挂载点和它的上级目录不在同一个设备上
+  local a b
+  a=$(stat -f %d "$CAGE_MOUNT" 2>/dev/null) || return 1
+  b=$(stat -f %d "$CAGE_MOUNT/.." 2>/dev/null) || return 1
+  [ -n "$a" ] && [ -n "$b" ] && [ "$a" != "$b" ]
+}
+
+need_open() {
+  is_mounted || die "保险箱现在是锁着的。先运行：cage open"
+}
+
+self_path() {
+  local dir
+  dir=$(cd "$(dirname "$0")" && pwd -P)
+  printf '%s/%s\n' "$dir" "$(basename "$0")"
+}
+
+save_config() {
+  mkdir -p "$CONFIG_DIR"
+  chmod 700 "$CONFIG_DIR"
+  {
+    printf 'CAGE_IMAGE=%q\n' "$CAGE_IMAGE"
+    printf 'CAGE_MOUNT=%q\n' "$CAGE_MOUNT"
+    printf 'CAGE_IDLE_MIN=%q\n' "$CAGE_IDLE_MIN"
+  } > "$CONFIG_FILE"
+  chmod 600 "$CONFIG_FILE"
+}
+
+# 列出正在使用保险箱的进程（本用户的）
+cage_pids() {
+  ps -x -o pid=,command= 2>/dev/null \
+    | grep -F "$CAGE_MOUNT/" \
+    | grep -v "grep -F" \
+    | awk -v self="$$" '$1 != self { print $1 }'
+}
+
+# ---------------------------------------------------------------- init
+
+cmd_init() {
+  need_macos
+  local size="${1:-50g}"
+  printf '%s' "$size" | grep -Eq '^[0-9]+[gGmM]$' \
+    || die "容量写法不对。例子：cage init 50g"
+  [ -e "$CAGE_IMAGE" ] && die "保险箱已经存在：$CAGE_IMAGE"
+  [ -e "$CAGE_MOUNT" ] && [ -n "$(ls -A "$CAGE_MOUNT" 2>/dev/null)" ] \
+    && die "$CAGE_MOUNT 已经存在而且不是空的，请先挪走。"
+
+  say "即将创建加密保险箱（AES-256），最大容量 $size，用多少占多少。"
+  say ""
+  say "请牢记下面三点："
+  say "  1. 密码只有你自己知道。忘了就永远打不开，没有任何人能帮你找回。"
+  say "  2. 建议 12 位以上，不要和别的账号共用。"
+  say "  3. 任何人（包括机主、客服）问你要这个密码，都不要给。"
+  say ""
+  say "接下来系统会让你输入两次密码，输入时屏幕上不显示字符。"
+  say ""
+
+  hdiutil create -type SPARSEBUNDLE -fs APFS -volname Cage \
+    -size "$size" -encryption AES-256 "$CAGE_IMAGE" \
+    || die "创建失败。"
+
+  save_config
+  say ""
+  say "保险箱已创建，现在打开它（需要再输入一次密码）。"
+  cmd_open --quiet || die "创建成功，但打开失败。请运行：cage open"
+
+  mkdir -p "$CAGE_MOUNT/Applications" "$CAGE_MOUNT/Documents" "$CAGE_MOUNT/Profiles"
+  say ""
+  say "完成。保险箱在：$CAGE_MOUNT"
+  say "  Applications  放你自己装的应用"
+  say "  Documents     放你的文件"
+  say "  Profiles      浏览器登录信息（用 cage browser 打开浏览器）"
+  say ""
+  say "用完记得上锁：cage close"
+}
+
+# ---------------------------------------------------------------- open
+
+cmd_open() {
+  need_macos
+  local quiet=0
+  [ "${1:-}" = "--quiet" ] && quiet=1
+
+  if is_mounted; then
+    say "保险箱已经是打开的：$CAGE_MOUNT"
+    return 0
+  fi
+  [ -e "$CAGE_IMAGE" ] || die "还没有保险箱。先运行：cage init"
+
+  mkdir -p "$CAGE_MOUNT" || die "无法创建 $CAGE_MOUNT"
+  chmod 700 "$CAGE_MOUNT"
+  [ -z "$(ls -A "$CAGE_MOUNT" 2>/dev/null)" ] \
+    || die "$CAGE_MOUNT 里有东西，保险箱没法挂在这里。请先把里面的文件挪走。"
+
+  if ! hdiutil attach "$CAGE_IMAGE" -mountpoint "$CAGE_MOUNT" -owners on -nobrowse; then
+    rmdir "$CAGE_MOUNT" 2>/dev/null
+    die "打开失败（密码不对，或者映像损坏）。"
+  fi
+  # 只有本用户能进这个目录
+  chmod 700 "$CAGE_MOUNT" 2>/dev/null
+
+  if [ "$quiet" -eq 0 ]; then
+    say "保险箱已打开：$CAGE_MOUNT"
+    open "$CAGE_MOUNT" 2>/dev/null
+  fi
+  return 0
+}
+
+# --------------------------------------------------------------- close
+
+cmd_close() {
+  need_macos
+  local force=0
+  [ "${1:-}" = "--force" ] && force=1
+
+  if ! is_mounted; then
+    say "保险箱已经是锁着的。"
+    return 0
+  fi
+
+  # 先请正在用保险箱的程序退出
+  local pids
+  pids=$(cage_pids)
+  if [ -n "$pids" ]; then
+    say "正在关闭保险箱里运行的程序…"
+    # shellcheck disable=SC2086
+    kill -TERM $pids 2>/dev/null
+    local i=0
+    while [ "$i" -lt 20 ] && [ -n "$(cage_pids)" ]; do
+      sleep 0.5
+      i=$((i + 1))
+    done
+  fi
+
+  if hdiutil detach "$CAGE_MOUNT" >/dev/null 2>&1; then
+    :
+  elif [ "$force" -eq 1 ]; then
+    pids=$(cage_pids)
+    # shellcheck disable=SC2086
+    [ -n "$pids" ] && kill -KILL $pids 2>/dev/null
+    hdiutil detach "$CAGE_MOUNT" -force >/dev/null 2>&1 \
+      || die "强制上锁也失败了。请重启电脑，重启后保险箱一定是锁着的。"
+  else
+    die "还有程序在用保险箱里的文件，没能上锁。关掉它们再试，或者运行：cage close --force"
+  fi
+
+  rmdir "$CAGE_MOUNT" 2>/dev/null
+  say "保险箱已上锁。"
+}
+
+# -------------------------------------------------------------- status
+
+cmd_status() {
+  need_macos
+  say "cage $VERSION"
+  if [ -e "$CAGE_IMAGE" ]; then
+    say "保险箱文件：$CAGE_IMAGE（已占用 $(du -sh "$CAGE_IMAGE" 2>/dev/null | awk '{print $1}')）"
+  else
+    say "保险箱文件：还没创建（运行 cage init）"
+    return 0
+  fi
+  if is_mounted; then
+    say "状态：打开，位置 $CAGE_MOUNT"
+  else
+    say "状态：已上锁"
+  fi
+  if [ "$CAGE_IDLE_MIN" -gt 0 ] 2>/dev/null && [ -f "$AGENT_PLIST" ]; then
+    say "自动上锁：无操作 $CAGE_IDLE_MIN 分钟后"
+  else
+    say "自动上锁：关闭"
+  fi
+}
+
+# -------------------------------------------------------------- passwd
+
+cmd_passwd() {
+  need_macos
+  [ -e "$CAGE_IMAGE" ] || die "还没有保险箱。"
+  is_mounted && die "请先上锁再改密码：cage close"
+  say "先输入旧密码，再输入两次新密码。"
+  hdiutil chpass "$CAGE_IMAGE" || die "改密码失败。"
+  say "密码已修改。"
+}
+
+# ------------------------------------------------------------- browser
+
+cmd_browser() {
+  need_macos
+  need_open
+  local app=""
+  local candidate
+  for candidate in \
+    "$CAGE_MOUNT/Applications/Google Chrome.app" \
+    "/Applications/Google Chrome.app" \
+    "$HOME/Applications/Google Chrome.app"; do
+    if [ -d "$candidate" ]; then
+      app="$candidate"
+      break
+    fi
+  done
+  [ -n "$app" ] || die "没找到 Google Chrome。请先安装（可以装到 $CAGE_MOUNT/Applications 里）。"
+
+  local profile="$CAGE_MOUNT/Profiles/Chrome"
+  mkdir -p "$profile"
+  local url="${1:-https://chatgpt.com}"
+  open -na "$app" --args "--user-data-dir=$profile" --no-first-run "$url" \
+    || die "浏览器启动失败。"
+  say "浏览器已启动，登录信息、Cookie 和历史记录都存在保险箱里。"
+}
+
+# --------------------------------------------------------------- adopt
+
+# 把一个文件夹搬进保险箱，原位置留一个指过去的链接
+cmd_adopt() {
+  need_macos
+  need_open
+  local src="${1:-}"
+  [ -n "$src" ] || die "用法：cage adopt <文件夹路径>"
+  [ -e "$src" ] || die "找不到：$src"
+  [ -L "$src" ] && die "$src 已经是一个链接，不能再搬。"
+  [ -d "$src" ] || die "只能搬文件夹：$src"
+
+  local parent name abs
+  parent=$(cd "$(dirname "$src")" && pwd -P) || die "路径无效：$src"
+  name=$(basename "$src")
+  abs="$parent/$name"
+  local home
+  home=$(cd "$HOME" && pwd -P)
+  local mnt
+  mnt=$(cd "$CAGE_MOUNT" && pwd -P)
+
+  case "$abs" in
+    "$mnt"|"$mnt"/*) die "这个文件夹已经在保险箱里了。" ;;
+  esac
+  case "$abs" in
+    "$home"/?*) : ;;
+    *) die "只能搬你自己主目录（$home）下面的文件夹。" ;;
+  esac
+
+  local rel="${abs#"$home"/}"
+  local dest="$CAGE_MOUNT/Adopted/$rel"
+  [ -e "$dest" ] && die "保险箱里已经有同名内容：$dest"
+
+  say "搬运：$abs"
+  say "  →  $dest"
+  mkdir -p "$(dirname "$dest")"
+  ditto "$abs" "$dest" || { rm -rf "$dest"; die "复制失败，原文件夹没有动。"; }
+  rm -rf "$abs" || die "已复制到保险箱，但原文件夹没删掉，请手动处理：$abs"
+  ln -s "$dest" "$abs" || die "已搬进保险箱，但链接没建成。数据在：$dest"
+  say "完成。保险箱锁上时，$abs 会打不开，这是正常的。"
+  warn "原位置的旧数据只是普通删除，理论上可能被专业手段从硬盘恢复。最敏感的东西请从一开始就直接存在保险箱里。"
+}
+
+# 把 adopt 搬进去的文件夹搬回原位
+cmd_release() {
+  need_macos
+  need_open
+  local link="${1:-}"
+  [ -n "$link" ] || die "用法：cage release <原来的文件夹路径>"
+  [ -L "$link" ] || die "$link 不是 cage adopt 留下的链接。"
+  local target
+  target=$(readlink "$link")
+  case "$target" in
+    "$CAGE_MOUNT/Adopted/"?*) : ;;
+    *) die "$link 没有指向保险箱。" ;;
+  esac
+  [ -d "$target" ] || die "保险箱里找不到：$target"
+  rm "$link" || die "删不掉链接：$link"
+  ditto "$target" "$link" || { ln -s "$target" "$link"; die "搬回失败，已恢复原样。"; }
+  rm -rf "$target"
+  say "已搬回：$link"
+}
+
+# ------------------------------------------------------------ autolock
+
+cmd_autolock() {
+  need_macos
+  local arg="${1:-}"
+  case "$arg" in
+    off|0)
+      launchctl bootout "gui/$(id -u)/$AGENT_LABEL" 2>/dev/null
+      rm -f "$AGENT_PLIST"
+      CAGE_IDLE_MIN=0
+      save_config
+      say "自动上锁已关闭。"
+      return 0
+      ;;
+    '')
+      die "用法：cage autolock <分钟数>   或   cage autolock off"
+      ;;
+  esac
+  printf '%s' "$arg" | grep -Eq '^[0-9]+$' || die "分钟数必须是数字。"
+  [ "$arg" -ge 5 ] || die "最少 5 分钟。"
+
+  CAGE_IDLE_MIN="$arg"
+  save_config
+
+  local me
+  me=$(self_path)
+  mkdir -p "$(dirname "$AGENT_PLIST")"
+  cat > "$AGENT_PLIST" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>$AGENT_LABEL</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/bin/bash</string>
+    <string>$me</string>
+    <string>watchdog</string>
+  </array>
+  <key>StartInterval</key>
+  <integer>60</integer>
+  <key>RunAtLoad</key>
+  <true/>
+</dict>
+</plist>
+EOF
+  launchctl bootout "gui/$(id -u)/$AGENT_LABEL" 2>/dev/null
+  launchctl bootstrap "gui/$(id -u)" "$AGENT_PLIST" \
+    || warn "定时任务没启动成功，重新登录一次系统后会生效。"
+  say "已开启：键盘鼠标 $arg 分钟没有操作就自动上锁。"
+  warn "自动上锁会强行关掉保险箱里正在运行的程序。如果你要让程序长时间无人值守地跑，请把分钟数设长，或者关闭自动上锁。"
+}
+
+idle_seconds() {
+  ioreg -c IOHIDSystem 2>/dev/null \
+    | awk '/HIDIdleTime/ { printf "%d\n", $NF / 1000000000; found = 1; exit } END { if (!found) print 0 }'
+}
+
+cmd_watchdog() {
+  is_mounted || return 0
+  [ "$CAGE_IDLE_MIN" -gt 0 ] 2>/dev/null || return 0
+  local idle
+  idle=$(idle_seconds)
+  if [ "$idle" -ge $((CAGE_IDLE_MIN * 60)) ]; then
+    cmd_close --force >/dev/null 2>&1
+    osascript -e 'display notification "长时间没有操作，保险箱已自动上锁。" with title "Cage"' >/dev/null 2>&1
+  fi
+  return 0
+}
+
+# --------------------------------------------------------------- audit
+
+AUDIT_WARN=0
+ok()   { printf '  [ 好 ] %s\n' "$*"; }
+note() { printf '  [留意] %s\n' "$*"; AUDIT_WARN=$((AUDIT_WARN + 1)); }
+info() { printf '  [信息] %s\n' "$*"; }
+
+cmd_audit() {
+  need_macos
+  local me
+  me=$(id -un)
+  say "体检：看看这台电脑上有哪些途径可能让别人看到你的东西。"
+  say "当前用户：$me"
+  say ""
+
+  say "1. 管理员账号"
+  local admins others=""
+  admins=$(dscl . -read /Groups/admin GroupMembership 2>/dev/null | sed 's/^GroupMembership: *//')
+  local a
+  for a in $admins; do
+    [ "$a" = "root" ] && continue
+    [ "$a" = "$me" ] && continue
+    others="$others $a"
+  done
+  if [ -n "$others" ]; then
+    note "除你之外还有管理员账号：$others"
+    info "管理员在保险箱打开期间可以读到里面的内容，也能装监控软件。锁上以后读不到。"
+  else
+    ok "没有别的管理员账号。"
+  fi
+
+  say "2. 现在登录着的人"
+  local sessions
+  sessions=$(who 2>/dev/null | awk '{print $1}' | sort -u | tr '\n' ' ')
+  if printf '%s' "$sessions" | tr ' ' '\n' | grep -v "^$me\$" | grep -q .; then
+    note "还有别的用户登录着：$sessions"
+  else
+    ok "只有你自己登录着。"
+  fi
+
+  say "3. 远程进入这台电脑的入口"
+  if launchctl print system/com.openssh.sshd >/dev/null 2>&1; then
+    note "远程登录（SSH）是开着的。"
+  else
+    ok "远程登录（SSH）没开。"
+  fi
+  if launchctl print system/com.apple.screensharing >/dev/null 2>&1; then
+    note "系统自带的屏幕共享是开着的。"
+  else
+    ok "系统自带的屏幕共享没开。"
+  fi
+  if pgrep -x ARDAgent >/dev/null 2>&1; then
+    note "远程管理（Apple Remote Desktop）在运行。"
+  fi
+  local remote
+  remote=$(pgrep -il 'rustdesk|anydesk|teamviewer|todesk|sunlogin|splashtop|parsec|jump desktop' 2>/dev/null | awk '{print $2}' | sort -u | tr '\n' ' ')
+  if [ -n "$remote" ]; then
+    info "正在运行的远程桌面软件：$remote（你自己就是靠它连进来的，确认没有你不认识的）"
+  fi
+
+  say "4. Apple 账号和设备管理"
+  if defaults read MobileMeAccounts Accounts 2>/dev/null | grep -q AccountID; then
+    note "你这个系统用户登录了 Apple 账号（iCloud）。如果那不是你自己的账号，请退出登录。"
+    info "iCloud 可能把桌面、文稿、钥匙串同步给账号主人。保险箱里的文件不会被同步。"
+  else
+    ok "你这个系统用户没有登录 Apple 账号。"
+  fi
+  local mdm
+  mdm=$(profiles status -type enrollment 2>/dev/null)
+  if printf '%s' "$mdm" | grep -qi 'MDM enrollment: Yes'; then
+    note "这台电脑被设备管理（MDM）托管，管理方可以远程装软件和改设置。"
+  else
+    ok "没有被设备管理（MDM）托管。"
+  fi
+
+  say "5. 可能录屏或记录键盘的软件"
+  local tcc_found=0 db rows
+  for db in "/Library/Application Support/com.apple.TCC/TCC.db" \
+            "$HOME/Library/Application Support/com.apple.TCC/TCC.db"; do
+    rows=$(sqlite3 "$db" "select service || ' ← ' || client from access where auth_value = 2 and service in ('kTCCServiceScreenCapture','kTCCServiceAccessibility','kTCCServiceListenEvent','kTCCServiceSystemPolicyAllFiles')" 2>/dev/null)
+    if [ -n "$rows" ]; then
+      tcc_found=1
+      printf '%s\n' "$rows" | sed 's/^/         /'
+    fi
+  done
+  if [ "$tcc_found" -eq 1 ]; then
+    info "上面这些程序有录屏、控制电脑、监听键盘或读取全部文件的权限。远程桌面软件在里面是正常的，其余的请确认认识。"
+  else
+    info "读不到权限记录（系统限制）。请手动看：系统设置 → 隐私与安全性 → 屏幕录制、辅助功能、输入监控、完全磁盘访问权限。"
+  fi
+
+  say "6. 开机自动运行的第三方程序"
+  local dir items
+  for dir in /Library/LaunchDaemons /Library/LaunchAgents "$HOME/Library/LaunchAgents"; do
+    items=$(ls "$dir" 2>/dev/null | grep -v '^com\.apple\.' | grep -v "^$AGENT_LABEL\.plist\$" | tr '\n' ' ')
+    [ -n "$items" ] && info "$dir：$items"
+  done
+  info "以上是清单，不代表有问题。有不认识的名字可以问机主是什么。"
+
+  say "7. 保险箱本身"
+  if [ -e "$CAGE_IMAGE" ]; then
+    if security find-generic-password -l "$(basename "$CAGE_IMAGE")" >/dev/null 2>&1; then
+      note "系统钥匙串里好像存了保险箱密码。这样知道系统登录密码的人就能打开保险箱。"
+      info "处理办法：打开“钥匙串访问”，搜索 $(basename "$CAGE_IMAGE") 并删除；以后不要在访达里双击映像并勾选“记住密码”。"
+    else
+      ok "系统钥匙串里没有存保险箱密码。"
+    fi
+    if is_mounted; then
+      local perm
+      perm=$(stat -f %Lp "$CAGE_MOUNT" 2>/dev/null)
+      if [ "$perm" = "700" ]; then
+        ok "保险箱打开着，目录权限只允许你自己进入。"
+      else
+        note "保险箱目录权限是 $perm，不是 700。运行 cage close 再 cage open 可修复。"
+      fi
+    else
+      ok "保险箱现在是锁着的。"
+    fi
+  else
+    info "还没有创建保险箱。"
+  fi
+
+  say "8. 系统保护"
+  if csrutil status 2>/dev/null | grep -q 'enabled'; then
+    ok "系统完整性保护（SIP）是开着的。"
+  else
+    note "系统完整性保护（SIP）没开，或查不到状态。"
+  fi
+
+  say ""
+  if [ "$AUDIT_WARN" -eq 0 ]; then
+    say "体检完毕：没有发现需要留意的项目。"
+  else
+    say "体检完毕：有 $AUDIT_WARN 项需要留意（见上面标了“留意”的行）。"
+  fi
+  say "提醒：体检只能发现常见情况，查不出所有监控手段。"
+  say "保险箱能保证的是：锁上以后，没有密码谁也读不了。"
+}
+
+# ------------------------------------------------------------- destroy
+
+cmd_destroy() {
+  need_macos
+  [ -e "$CAGE_IMAGE" ] || die "没有保险箱可删。"
+  is_mounted && die "请先上锁：cage close"
+  say "这会永久删除保险箱和里面的全部内容，无法恢复。"
+  printf '确认删除请输入大写的 DELETE：'
+  local answer=""
+  read -r answer
+  [ "$answer" = "DELETE" ] || die "已取消。"
+  rm -rf "$CAGE_IMAGE" || die "删除失败。"
+  launchctl bootout "gui/$(id -u)/$AGENT_LABEL" 2>/dev/null
+  rm -f "$AGENT_PLIST" "$CONFIG_FILE"
+  say "保险箱已删除。"
+}
+
+# ---------------------------------------------------------------- help
+
+cmd_help() {
+  cat <<EOF
+cage $VERSION — 只有你自己知道密码的加密保险箱
+
+日常使用
+  cage open               打开保险箱（输入密码）
+  cage close              上锁（加 --force 强制关闭占用的程序）
+  cage browser [网址]     用保险箱里的资料启动 Chrome，默认打开 ChatGPT
+  cage status             查看当前状态
+
+第一次使用
+  cage init [容量]        创建保险箱，默认最大 50g，例如 cage init 100g
+  cage audit              体检：检查这台电脑上可能看到你数据的途径
+
+其他
+  cage adopt <文件夹>     把主目录下的一个文件夹搬进保险箱，原位置留链接
+  cage release <文件夹>   把 adopt 搬进去的文件夹搬回原位
+  cage autolock <分钟>    无操作多少分钟后自动上锁；cage autolock off 关闭
+  cage passwd             修改保险箱密码
+  cage destroy            永久删除保险箱
+
+保险箱位置：$CAGE_MOUNT
+保险箱文件：$CAGE_IMAGE
+EOF
+}
+
+main() {
+  local cmd="${1:-help}"
+  [ "$#" -gt 0 ] && shift
+  case "$cmd" in
+    init)     cmd_init "$@" ;;
+    open)     cmd_open "$@" ;;
+    close|lock) cmd_close "$@" ;;
+    status)   cmd_status ;;
+    passwd)   cmd_passwd ;;
+    browser)  cmd_browser "$@" ;;
+    adopt)    cmd_adopt "$@" ;;
+    release)  cmd_release "$@" ;;
+    autolock) cmd_autolock "$@" ;;
+    watchdog) cmd_watchdog ;;
+    audit)    cmd_audit ;;
+    destroy)  cmd_destroy ;;
+    version|-v|--version) say "cage $VERSION" ;;
+    help|-h|--help) cmd_help ;;
+    *) die "不认识的命令：$cmd（运行 cage help 看用法）" ;;
+  esac
+}
+
+main "$@"
