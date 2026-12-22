@@ -102,6 +102,23 @@ tail -n +2 "\$STATE/answers" > "\$STATE/answers.tmp"; mv "\$STATE/answers.tmp" "
 printf '%s\n' "\$line"
 EOF
 
+stub defaults <<EOF
+#!/bin/bash
+case "\$*" in
+  *"Contents/Info CFBundleIdentifier") cat "$STATE/bundle-id" 2>/dev/null || echo com.openai.codex ;;
+  *"Contents/Info CFBundleExecutable") echo ChatGPT ;;
+  *) exit 1 ;;
+esac
+EOF
+
+stub pgrep <<EOF
+#!/bin/bash
+case "\$*" in
+  *ChatGPT.app*) [ -f "$STATE/chatgpt-running" ] && exit 0 ;;
+esac
+exit 1
+EOF
+
 for name in open launchctl; do
   stub "$name" <<EOF
 #!/bin/bash
@@ -347,6 +364,139 @@ answers "更多…" "CANCEL"
 check  "更多里点取消" "$CAGE" gui
 check  "之后仍是打开状态" test -f "$STATE/mounted"
 "$CAGE" close >/dev/null
+
+echo "== ChatGPT 桌面应用：从保险箱打开 =="
+export CAGE_VERIFY_TICKS=4
+FAKE="$HOME/Applications/ChatGPT.app"
+mkdir -p "$FAKE/Contents/MacOS"
+cat > "$FAKE/Contents/MacOS/ChatGPT" <<EOF
+#!/bin/bash
+echo "chatgpt-launch home=\$CODEX_HOME data=\$CODEX_ELECTRON_USER_DATA_PATH args=\$*" >> "$STATE/calls"
+[ -f "$STATE/no-redirect" ] && exit 0
+echo x > "\$CODEX_ELECTRON_USER_DATA_PATH/Local State"
+echo token > "\$CODEX_HOME/auth.json"
+EOF
+chmod +x "$FAKE/Contents/MacOS/ChatGPT"
+CGDIR="$HOME/Cage/Profiles/ChatGPT"
+
+refute "锁着时不能打开 ChatGPT" "$CAGE" chatgpt
+"$CAGE" open >/dev/null
+check  "打开 ChatGPT" "$CAGE" chatgpt
+check  "CODEX_HOME 指向保险箱" grep -qF "chatgpt-launch home=$CGDIR/codex-home " "$STATE/calls"
+check  "应用数据目录指向保险箱" grep -qF "data=$CGDIR/app-data args=--user-data-dir=$CGDIR/app-data" "$STATE/calls"
+check  "登录文件写在保险箱里" test -f "$CGDIR/codex-home/auth.json"
+check  "网页登录数据写在保险箱里" test -f "$CGDIR/app-data/Local State"
+refute "主目录里没有生成 .codex" test -e "$HOME/.codex"
+"$CAGE" close >/dev/null
+refute "上锁后登录文件不可见" test -e "$CGDIR/codex-home/auth.json"
+"$CAGE" open >/dev/null
+check  "再打开后登录文件还在" test -f "$CGDIR/codex-home/auth.json"
+
+touch "$STATE/no-redirect"
+out=$("$CAGE" chatgpt 2>&1)
+check  "数据没写进保险箱时报警" out_has "$out" "没有检测到它把数据写进保险箱"
+rm "$STATE/no-redirect"
+
+echo com.openai.chat > "$STATE/bundle-id"
+out=$("$CAGE" chatgpt 2>&1)
+check  "旧版 Classic 被拒绝" out_has "$out" "Classic"
+echo com.example.other > "$STATE/bundle-id"
+: > "$STATE/calls"
+refute "不认识的版本被拒绝" "$CAGE" chatgpt
+refute "被拒绝时没有启动应用" grep -q chatgpt-launch "$STATE/calls"
+rm "$STATE/bundle-id"
+mv "$FAKE" "$FAKE.away"
+refute "没装 ChatGPT 时报错" "$CAGE" chatgpt
+mv "$FAKE.away" "$FAKE"
+
+echo "== ChatGPT 桌面应用：封存外面的旧数据 =="
+make_outside() {
+  mkdir -p "$HOME/.codex/sessions" "$HOME/.codex/packages" "$HOME/Library/Application Support/Codex/Default"
+  echo token > "$HOME/.codex/auth.json"
+  echo chat > "$HOME/.codex/sessions/a.jsonl"
+  echo db > "$HOME/.codex/state_5.sqlite"
+  echo bin > "$HOME/.codex/packages/keep"
+  echo cookie > "$HOME/Library/Application Support/Codex/Default/Cookies"
+}
+sealed() { ls -d "$HOME/Cage/Documents/封存的旧 ChatGPT 数据 "* 2>/dev/null | tail -n 1; }
+check  "外面没有东西时 seal 不报错" "$CAGE" chatgpt-seal
+make_outside
+out=$("$CAGE" chatgpt 2>&1)
+check  "打开时提醒外面有残留" out_has "$out" "chatgpt-seal"
+out=$("$CAGE" audit 2>&1)
+check  "体检列出外面的登录文件" out_has "$out" ".codex/auth.json"
+touch "$STATE/chatgpt-running"
+refute "ChatGPT 开着时不封存" "$CAGE" chatgpt-seal
+check  "开着时原件不动" test -f "$HOME/.codex/auth.json"
+rm "$STATE/chatgpt-running"
+check  "封存成功" "$CAGE" chatgpt-seal
+S=$(sealed)
+check  "登录文件进了保险箱" test -f "$S/.codex/auth.json"
+check  "会话记录进了保险箱" test -f "$S/.codex/sessions/a.jsonl"
+check  "数据库进了保险箱" test -f "$S/.codex/state_5.sqlite"
+check  "Cookie 进了保险箱" test -f "$S/Library/Application Support/Codex/Default/Cookies"
+refute "外面的登录文件已删除" test -e "$HOME/.codex/auth.json"
+refute "外面的会话记录已删除" test -e "$HOME/.codex/sessions"
+refute "外面的 Cookie 已删除" test -e "$HOME/Library/Application Support/Codex"
+check  "程序自己的组件没被动" test -f "$HOME/.codex/packages/keep"
+out=$("$CAGE" audit 2>&1)
+check  "封存后体检不再报" out_has "$out" "没有发现 ChatGPT / Codex 的登录信息"
+
+echo "== ChatGPT 桌面应用：图形界面 =="
+MENU="打开 ChatGPT 桌面应用（含 Codex）"
+make_outside
+answers "更多…" "$MENU" "先不管"
+check  "选先不管也能打开" "$CAGE" gui
+check  "先不管时外面的原件保留" test -f "$HOME/.codex/auth.json"
+check  "提示了残留的风险" dialog_has "机主能看到它们"
+touch "$STATE/chatgpt-running"
+answers "更多…" "$MENU" "封存进保险箱" "好"
+"$CAGE" gui
+check  "开着时要求先退出" dialog_has "请先完全退出 ChatGPT"
+check  "开着时原件不动" test -f "$HOME/.codex/auth.json"
+rm "$STATE/chatgpt-running"
+: > "$STATE/calls"
+answers "更多…" "$MENU" "封存进保险箱" "好"
+check  "界面里封存并打开" "$CAGE" gui
+refute "外面的登录文件已删除" test -e "$HOME/.codex/auth.json"
+check  "封存后启动了应用" grep -q chatgpt-launch "$STATE/calls"
+check  "对话框的回答都用完了" left
+rm -f "$CGDIR/codex-home/auth.json"
+answers "更多…" "$MENU" "好"
+"$CAGE" gui
+check  "第一次打开时说明要重新登录" dialog_has "第一次需要重新登录"
+check  "说明了聊天记录在服务器上" dialog_has "OpenAI 的服务器"
+answers "更多…" "$MENU"
+"$CAGE" gui
+refute "已登录后不再重复说明" dialog_has "第一次需要重新登录"
+touch "$STATE/no-redirect"
+answers "更多…" "$MENU" "好"
+"$CAGE" gui
+check  "界面里数据没写进保险箱时报警" dialog_has "请先不要登录"
+rm "$STATE/no-redirect"
+
+echo "== 拖应用进来时的提醒 =="
+mkdir -p "$HOME/Desktop/Other.app/Contents"
+echo f > "$HOME/Desktop/plain.txt"
+answers "只复制" "好"
+"$CAGE" gui-drop "$HOME/Desktop/Other.app"
+check  "拖应用时提醒数据不跟着走" dialog_has "搬进来的只是应用本身"
+answers "只复制" "好"
+"$CAGE" gui-drop "$HOME/Desktop/plain.txt"
+refute "只拖文件时不提醒" dialog_has "搬进来的只是应用本身"
+
+echo "== Codex 命令行 =="
+mkdir -p "$TMP/cli"
+cat > "$TMP/cli/codex" <<EOF
+#!/bin/bash
+echo "codex-cli home=\$CODEX_HOME args=\$*" >> "$STATE/calls"
+EOF
+chmod +x "$TMP/cli/codex"
+check  "cage codex 能运行" env PATH="$TMP/cli:$PATH" "$CAGE" codex exec hello
+check  "Codex 的数据目录在保险箱里" grep -qF "codex-cli home=$CGDIR/codex-home args=exec hello" "$STATE/calls"
+refute "没装 codex 时报错" "$CAGE" codex
+"$CAGE" close >/dev/null
+refute "锁着时 cage codex 拒绝" env PATH="$TMP/cli:$PATH" "$CAGE" codex
 
 echo
 echo "通过 $PASS 项，失败 $FAIL 项"

@@ -6,8 +6,9 @@
 # 整个脚本只调用系统自带命令，不联网。
 
 set -u
+ORIG_PATH="$PATH"
 PATH="/usr/bin:/bin:/usr/sbin:/sbin"
-VERSION="0.2.0"
+VERSION="0.3.0"
 export LC_ALL="en_US.UTF-8"
 CAGE_GUI=0
 GUI_TITLE="Cage 保险箱"
@@ -541,7 +542,26 @@ cmd_audit() {
     info "还没有创建保险箱。"
   fi
 
-  say "8. 系统保护"
+  say "8. 保险箱外面的 ChatGPT / Codex 数据"
+  local outside
+  outside=$(outside_chatgpt_items)
+  if [ -n "$outside" ]; then
+    note "保险箱外面有 ChatGPT / Codex 的登录信息或记录，机主看得到："
+    printf '%s\n' "$outside" | sed 's/^/         /'
+    info "处理办法：退出 ChatGPT，从 Cage 的“更多…”里打开 ChatGPT 桌面应用并选“封存进保险箱”，或运行 cage chatgpt-seal。"
+  else
+    ok "保险箱外面没有发现 ChatGPT / Codex 的登录信息或记录。"
+  fi
+
+  say "9. Chrome 有没有被统一管理"
+  if ls "/Library/Managed Preferences/com.google.Chrome.plist" "/Library/Managed Preferences"/*/com.google.Chrome.plist >/dev/null 2>&1; then
+    note "这台电脑给 Chrome 设了管理策略。管理员可以用它给所有 Chrome（包括保险箱浏览器）强制安装扩展。"
+    info "请在保险箱浏览器里打开 chrome://policy 和 chrome://extensions，确认没有你不认识的项目。"
+  else
+    ok "没有发现针对 Chrome 的管理策略。"
+  fi
+
+  say "10. 系统保护"
   if csrutil status 2>/dev/null | grep -q 'enabled'; then
     ok "系统完整性保护（SIP）是开着的。"
   else
@@ -573,6 +593,194 @@ cmd_destroy() {
   launchctl bootout "gui/$(id -u)/$AGENT_LABEL" 2>/dev/null
   rm -f "$AGENT_PLIST" "$CONFIG_FILE"
   say "保险箱已删除。"
+}
+
+# ------------------------------------------------------------- chatgpt
+# ChatGPT 桌面应用（2026 年 7 月起的新版，内含 Codex，bundle id com.openai.codex）
+# 默认把登录信息和记录写在主目录里：~/.codex 和 ~/Library/Application Support/Codex。
+# 应用放在哪都一样，所以光把应用拖进保险箱保护不了这些数据。
+# 这里在启动时让它改写到保险箱里：
+#   CODEX_HOME                     OpenAI 文档里有（登录、Codex 会话记录、配置）
+#   CODEX_ELECTRON_USER_DATA_PATH  没有官方文档（网页登录状态、Cookie、缓存）
+#   --user-data-dir                同上
+# 后两个将来的版本可能失效，所以启动后会检查数据是不是真的写进了保险箱。
+
+CG_BUNDLE_ID="com.openai.codex"
+CG_HOME=""
+CG_DATA=""
+CG_APP=""
+CG_BIN=""
+
+chatgpt_dirs() {
+  CG_HOME="$CAGE_MOUNT/Profiles/ChatGPT/codex-home"
+  CG_DATA="$CAGE_MOUNT/Profiles/ChatGPT/app-data"
+}
+
+find_chatgpt_app() {
+  local candidate id exe
+  CG_APP=""
+  for candidate in \
+    "$CAGE_MOUNT/Applications/ChatGPT.app" \
+    "/Applications/ChatGPT.app" \
+    "$HOME/Applications/ChatGPT.app"; do
+    if [ -d "$candidate" ]; then
+      CG_APP="$candidate"
+      break
+    fi
+  done
+  [ -n "$CG_APP" ] || die "没找到 ChatGPT 应用。请先从 chatgpt.com/download 下载安装。"
+
+  id=$(defaults read "$CG_APP/Contents/Info" CFBundleIdentifier 2>/dev/null)
+  [ "$id" = "com.openai.chat" ] \
+    && die "这是旧版的 ChatGPT（Classic），它的数据没法改存到保险箱。请安装新版 ChatGPT，或者改用“保险箱浏览器”。"
+  [ "$id" = "$CG_BUNDLE_ID" ] \
+    || die "不认识这个版本的 ChatGPT 应用（标识：${id:-读不到}），不确定它会把数据写到哪，所以没有打开。请改用“保险箱浏览器”。"
+
+  exe=$(defaults read "$CG_APP/Contents/Info" CFBundleExecutable 2>/dev/null)
+  CG_BIN="$CG_APP/Contents/MacOS/$exe"
+  if [ -z "$exe" ] || [ ! -x "$CG_BIN" ]; then
+    die "ChatGPT 应用不完整，找不到可执行文件。请重新安装。"
+  fi
+}
+
+# 列出保险箱外面现存的 ChatGPT / Codex 登录信息和记录（每行一个路径）
+outside_chatgpt_items() {
+  local p
+  for p in \
+    "$HOME/.codex/auth.json" \
+    "$HOME/.codex/.credentials.json" \
+    "$HOME/.codex/sessions" \
+    "$HOME/.codex/archived_sessions" \
+    "$HOME/.codex/history.jsonl" \
+    "$HOME/.codex/memories" \
+    "$HOME/Library/Application Support/Codex"; do
+    [ -e "$p" ] && printf '%s\n' "$p"
+  done
+  for p in "$HOME/.codex"/state_*.sqlite*; do
+    [ -e "$p" ] && printf '%s\n' "$p"
+  done
+  return 0
+}
+
+# 有没有任何 ChatGPT 应用在运行（不管数据存在哪）
+chatgpt_running() {
+  pgrep -f "ChatGPT.app/Contents/MacOS/" >/dev/null 2>&1
+}
+
+# 保险箱版的 ChatGPT 是不是已经开着
+chatgpt_caged_running() {
+  ps -x -o command= 2>/dev/null | grep -F -- "--user-data-dir=$CG_DATA" | grep -v "grep -F" | grep -q .
+}
+
+# 把保险箱外面的登录信息和记录搬进保险箱的 Documents 留档，并从外面删掉。
+# 不会让新应用接着用这些旧数据，只是不让它们留在外面。
+# 输出封存到的文件夹。返回 1 表示有东西没搬成。
+seal_outside_chatgpt() {
+  local items item rel rc=0
+  local dest
+  dest="$CAGE_MOUNT/Documents/封存的旧 ChatGPT 数据 $(date +%Y%m%d-%H%M%S)"
+  items=$(outside_chatgpt_items)
+  [ -n "$items" ] || return 0
+  mkdir -p "$dest" || return 1
+  while IFS= read -r item; do
+    [ -n "$item" ] || continue
+    case "$item" in
+      "$HOME"/?*) : ;;
+      *) rc=1; continue ;;
+    esac
+    rel="${item#"$HOME"/}"
+    mkdir -p "$(dirname "$dest/$rel")" || { rc=1; continue; }
+    if ditto "$item" "$dest/$rel"; then
+      rm -rf "$item" || rc=1
+    else
+      rc=1
+    fi
+  done <<EOF
+$items
+EOF
+  printf '%s\n' "$dest"
+  return "$rc"
+}
+
+# 启动 ChatGPT，数据写进保险箱。
+# 返回：0 已确认数据写进了保险箱，3 启动了但没检测到数据写进保险箱
+launch_chatgpt() {
+  chatgpt_dirs
+  mkdir -p "$CG_HOME" "$CG_DATA" || die "无法在保险箱里创建 ChatGPT 的数据文件夹。"
+
+  local stamp="${TMPDIR:-/tmp}/cage-chatgpt-stamp.$$"
+  : > "$stamp"
+  sleep 1
+
+  # 直接启动应用里的可执行文件，不经过 open：
+  # 这样即使有另一个普通方式打开的 ChatGPT，也不会被转交给它而丢掉这些设置。
+  env -u LC_ALL PATH="$ORIG_PATH" \
+    CODEX_HOME="$CG_HOME" CODEX_ELECTRON_USER_DATA_PATH="$CG_DATA" \
+    nohup "$CG_BIN" "--user-data-dir=$CG_DATA" >/dev/null 2>&1 &
+
+  # 最多等 20 秒（CAGE_VERIFY_TICKS 以半秒为单位，测试时用来缩短等待）
+  local i=0 hit="" ticks="${CAGE_VERIFY_TICKS:-40}"
+  while [ "$i" -lt "$ticks" ]; do
+    hit=$(find "$CG_DATA" "$CG_HOME" -newer "$stamp" 2>/dev/null | head -n 1)
+    [ -n "$hit" ] && break
+    sleep 0.5
+    i=$((i + 1))
+  done
+  rm -f "$stamp"
+  [ -n "$hit" ] || return 3
+  return 0
+}
+
+REDIRECT_FAIL_MSG="ChatGPT 打开了，但没有检测到它把数据写进保险箱。这个版本可能不再支持改存位置。请先不要登录，直接退出，改用“保险箱浏览器”。"
+
+cmd_chatgpt() {
+  need_macos
+  need_open
+  find_chatgpt_app
+  chatgpt_dirs
+  if chatgpt_caged_running; then
+    say "保险箱版的 ChatGPT 已经开着了。"
+    return 0
+  fi
+  if [ -n "$(outside_chatgpt_items)" ]; then
+    warn "保险箱外面留着 ChatGPT / Codex 的登录信息或记录（以前用普通方式打开时留下的）。"
+    warn "机主能看到它们。退出 ChatGPT 后运行 cage chatgpt-seal 可以把它们封存进保险箱。"
+  fi
+  say "正在打开 ChatGPT，并确认它把数据写进保险箱…"
+  if launch_chatgpt; then
+    say "ChatGPT 已打开。这个窗口的登录信息和 Codex 记录存在保险箱里：$CAGE_MOUNT/Profiles/ChatGPT"
+    say "提醒：用普通方式（访达、程序坞）打开的 ChatGPT 不在保险箱里。"
+  else
+    die "$REDIRECT_FAIL_MSG"
+  fi
+}
+
+cmd_chatgpt_seal() {
+  need_macos
+  need_open
+  if [ -z "$(outside_chatgpt_items)" ]; then
+    say "保险箱外面没有 ChatGPT / Codex 的登录信息或记录。"
+    return 0
+  fi
+  chatgpt_running && die "请先完全退出 ChatGPT（Command+Q），再运行一次。"
+  local dest
+  if dest=$(seal_outside_chatgpt); then
+    say "已封存到：$dest"
+    say "外面的那份已删除。普通方式打开的 ChatGPT 会变成未登录。"
+  else
+    die "有些内容没能搬进保险箱，仍留在外面。已搬的在：$dest"
+  fi
+}
+
+# 在保险箱里运行 Codex 命令行：登录信息和会话记录都存进保险箱
+cmd_codex() {
+  need_macos
+  need_open
+  chatgpt_dirs
+  mkdir -p "$CG_HOME" || die "无法在保险箱里创建 Codex 的数据文件夹。"
+  PATH="$ORIG_PATH"
+  command -v codex >/dev/null 2>&1 || die "没找到 codex 命令，请先安装 Codex 命令行。"
+  CODEX_HOME="$CG_HOME" exec codex "$@"
 }
 
 # ----------------------------------------------------------------- gui
@@ -734,6 +942,42 @@ gui_audit() {
   open -e "$report"
 }
 
+gui_chatgpt() {
+  find_chatgpt_app
+  chatgpt_dirs
+  if chatgpt_caged_running; then
+    gui_alert "保险箱版的 ChatGPT 已经开着了。"
+    return 0
+  fi
+
+  local pick dest
+  if [ -n "$(outside_chatgpt_items)" ]; then
+    pick=$(gui_buttons "保险箱外面留着 ChatGPT / Codex 的登录信息或记录，是以前用普通方式打开时留下的。机主能看到它们，还能拿去在别的电脑上登录你的账号。${NL}${NL}“封存进保险箱”：把它们搬进保险箱的 Documents 留档，并从外面删掉。之后普通方式打开的 ChatGPT 会变成未登录。" "取消|先不管|封存进保险箱" "封存进保险箱") || return 0
+    if [ "$pick" = "封存进保险箱" ]; then
+      if chatgpt_running; then
+        gui_alert "请先完全退出 ChatGPT（按 Command+Q），再来一次。"
+        return 0
+      fi
+      if dest=$(seal_outside_chatgpt); then
+        gui_alert "已封存，外面的那份已删除。${NL}${NL}存放位置：$dest"
+      else
+        gui_alert "有些内容没能搬进保险箱，仍留在外面。请运行体检查看还剩什么。"
+      fi
+    fi
+  fi
+
+  local first=0
+  [ -e "$CG_HOME/auth.json" ] || first=1
+  if launch_chatgpt; then
+    if [ "$first" -eq 1 ]; then
+      gui_alert "ChatGPT 已打开，这个窗口的登录信息和 Codex 记录都存在保险箱里。${NL}${NL}· 第一次需要重新登录。${NL}· 以后都从 Cage 的“更多…”里打开。用访达或程序坞直接打开的 ChatGPT 不在保险箱里。${NL}· 普通聊天记录存在 OpenAI 的服务器上，能登录这个账号的人都看得到，保险箱管不了。"
+    fi
+  else
+    gui_alert "$REDIRECT_FAIL_MSG"
+  fi
+  return 0
+}
+
 gui_menu() {
   local pick
   pick=$(gui_choice "保险箱现在是打开的。${NL}位置：$CAGE_MOUNT${NL}${NL}把文件或应用拖到 Cage 图标上，就会搬进保险箱。" "更多…|打开文件夹|上锁" "上锁") || return 0
@@ -741,8 +985,9 @@ gui_menu() {
     上锁)       gui_lock ;;
     打开文件夹) open "$CAGE_MOUNT" ;;
     *)
-      pick=$(gui_list "还要做什么？" "用保险箱浏览器打开 ChatGPT|自动上锁设置|修改密码|给这台电脑体检") || return 0
+      pick=$(gui_list "还要做什么？" "打开 ChatGPT 桌面应用（含 Codex）|用保险箱浏览器打开 ChatGPT|自动上锁设置|修改密码|给这台电脑体检") || return 0
       case "$pick" in
+        打开\ ChatGPT\ 桌面应用*) gui_chatgpt ;;
         用保险箱浏览器*) cmd_browser >/dev/null ;;
         自动上锁设置)    gui_autolock ;;
         修改密码)        gui_passwd ;;
@@ -836,10 +1081,13 @@ cmd_gui_drop() {
   pick=$(gui_buttons "把 $# 个项目放进保险箱？${NL}${NL}“搬进去”：放好后删除原处的那一份，只在保险箱里留一份。${NL}“只复制”：原处的那一份保留，别人仍然看得到。" "取消|只复制|搬进去" "搬进去") || return 0
   [ "$pick" = "搬进去" ] && move=1
 
-  local src good=0 bad=""
+  local src good=0 bad="" apps=0
   for src in "$@"; do
     if put_in_cage "$src" "$move"; then
       good=$((good + 1))
+      case "${src%/}" in
+        *.app) apps=$((apps + 1)) ;;
+      esac
     else
       bad="$bad${NL}· $(basename "$src")"
     fi
@@ -850,6 +1098,9 @@ cmd_gui_drop() {
   [ "$move" -eq 1 ] && msg="$msg原处的已删除。"
   [ -n "$bad" ] && msg="$msg${NL}${NL}下面这些没有处理成功，原处的文件没有动或没删掉，请检查：$bad"
   msg="$msg${NL}${NL}文件在保险箱的 Documents 里，应用在 Applications 里。"
+  if [ "$apps" -gt 0 ]; then
+    msg="$msg${NL}${NL}注意：搬进来的只是应用本身。应用的登录状态和使用记录不存在应用里面，仍然留在保险箱外面，机主看得到。${NL}ChatGPT 请从“更多…”里的“打开 ChatGPT 桌面应用”启动，那样它的登录和 Codex 记录才会存进保险箱。其他应用请到它自己的设置里找有没有“数据存放位置”。"
+  fi
   gui_alert "$msg"
 }
 
@@ -867,6 +1118,9 @@ cage $VERSION — 只有你自己知道密码的加密保险箱
   cage open               打开保险箱（输入密码）
   cage close              上锁（加 --force 强制关闭占用的程序）
   cage browser [网址]     用保险箱里的资料启动 Chrome，默认打开 ChatGPT
+  cage chatgpt            打开 ChatGPT 桌面应用（含 Codex），登录和记录存进保险箱
+  cage codex [参数…]      运行 Codex 命令行，登录和会话记录存进保险箱
+  cage chatgpt-seal       把保险箱外面残留的 ChatGPT / Codex 登录和记录封存进保险箱
   cage status             查看当前状态
 
 第一次使用
@@ -897,6 +1151,9 @@ main() {
     status)   cmd_status ;;
     passwd)   cmd_passwd ;;
     browser)  cmd_browser "$@" ;;
+    chatgpt)  cmd_chatgpt ;;
+    chatgpt-seal) cmd_chatgpt_seal ;;
+    codex)    cmd_codex "$@" ;;
     adopt)    cmd_adopt "$@" ;;
     release)  cmd_release "$@" ;;
     autolock) cmd_autolock "$@" ;;
