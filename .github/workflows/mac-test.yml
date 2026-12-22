@@ -12,7 +12,12 @@ permissions:
 
 jobs:
   mac:
-    runs-on: macos-latest
+    # 两种芯片各跑一遍。GitHub 的 Mac 测试机有时要排队，哪台先空哪台先出结果。
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, macos-15-intel]
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
