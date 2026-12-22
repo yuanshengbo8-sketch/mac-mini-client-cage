@@ -117,10 +117,6 @@ answers "开始设置" "$PW1" "$PW1" "好"
 "$CAGE" gui
 check  "映像已创建" test -d "$IMG"
 check  "保险箱挂在 ~/Cage" mounted
-enc=$(hdiutil isencrypted "$IMG" 2>&1)
-printf '%s\n' "$enc" | sed 's/^/      /'
-check  "映像确实是加密的" out_has "$enc" "encrypted: YES"
-check  "密钥长度 256 位" out_has "$enc" "256"
 check  "目录权限是 700" test "$(stat -f %Lp "$MNT")" = "700"
 check  "建好了 Documents" test -d "$MNT/Documents"
 check  "回答都用完了（对话框数量对得上）" test ! -s "$STATE/answers"
@@ -132,6 +128,11 @@ check  "上锁成功" "$CAGE" close
 refute "已卸载" mounted
 refute "上锁后看不到文件" test -e "$MNT/Documents/note.txt"
 refute "映像文件里搜不到明文" grep -rqaF "$MARK" "$IMG"
+# 映像挂着的时候系统不让查，所以锁上以后再问系统它是不是加密的
+enc=$(hdiutil isencrypted "$IMG" 2>&1)
+printf '%s\n' "$enc" | sed 's/^/      /'
+check  "系统确认映像是加密的" out_has "$enc" "encrypted: YES"
+check  "密钥长度 256 位" out_has "$enc" "256"
 
 echo "== 3. 解锁：先输错再输对 =="
 answers "definitely-wrong" "$PW1" "CANCEL"
