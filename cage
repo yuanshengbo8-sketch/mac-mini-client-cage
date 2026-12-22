@@ -8,7 +8,7 @@
 set -u
 ORIG_PATH="$PATH"
 PATH="/usr/bin:/bin:/usr/sbin:/sbin"
-VERSION="0.3.0"
+VERSION="0.4.0"
 export LC_ALL="en_US.UTF-8"
 CAGE_GUI=0
 GUI_TITLE="Cage 保险箱"
@@ -595,6 +595,162 @@ cmd_destroy() {
   say "保险箱已删除。"
 }
 
+# ----------------------------------------------------------------- run
+# 通用入口：从保险箱打开任意应用，尝试让它把数据存进保险箱。
+#
+# macOS 没有“让任意应用改存数据”的通用开关，数据写到哪由应用自己决定。
+# 这里用的是 --user-data-dir 启动参数：基于 Chromium / Electron 的应用大多认它，
+# 其他应用会直接忽略。所以启动后要检查：
+#   · 保险箱里给它准备的文件夹有没有被写入
+#   · 它在保险箱外的常见位置有没有写东西
+# 然后如实报告，不假装成功。
+
+RUN_NAME=""
+RUN_ID=""
+RUN_DIR=""
+RUN_MAJOR=""
+RUN_MINOR=""
+
+# 按名字或路径找应用，输出 .app 的路径
+resolve_app() {
+  local arg="${1%/}" dir
+  if [ -d "$arg" ]; then
+    case "$arg" in
+      *.app) printf '%s\n' "$arg"; return 0 ;;
+    esac
+  fi
+  arg="${arg%.app}"
+  for dir in "$CAGE_MOUNT/Applications" "/Applications" "$HOME/Applications"; do
+    if [ -d "$dir/$arg.app" ]; then
+      printf '%s\n' "$dir/$arg.app"
+      return 0
+    fi
+  done
+  return 1
+}
+
+# 是不是沙盒应用（通常来自 App Store）：系统把它的数据固定放在 ~/Library/Containers
+app_is_sandboxed() {
+  local ent
+  ent=$(codesign -d --entitlements - --xml "$1" 2>/dev/null | tr -d '\n\t ')
+  case "$ent" in
+    *"com.apple.security.app-sandbox</key><true/>"*) return 0 ;;
+  esac
+  codesign -d --entitlements - "$1" 2>/dev/null | grep -A2 'com.apple.security.app-sandbox' | grep -qi 'true'
+}
+
+# 列出启动后被写过的保险箱外位置。$1 标识，$2 应用名，$3 时间戳文件，$4 major 或 minor
+# major：通常存登录状态和主要数据的位置；minor：缓存、日志、偏好设置、窗口恢复
+outside_touched() {
+  local id="$1" name="$2" stamp="$3" kind="$4" lib="$HOME/Library" p
+  if [ "$kind" = "major" ]; then
+    set -- "$lib/Application Support/$id" "$lib/Application Support/$name" \
+      "$lib/Containers/$id" "$lib/HTTPStorages/$id" "$lib/HTTPStorages/$id.binarycookies" \
+      "$lib/WebKit/$id" "$lib/Cookies/$id.binarycookies"
+  else
+    set -- "$lib/Caches/$id" "$lib/Caches/$name" "$lib/Logs/$id" "$lib/Logs/$name" \
+      "$lib/Preferences/$id.plist" "$lib/Saved Application State/$id.savedState"
+  fi
+  for p in "$@"; do
+    [ -e "$p" ] || continue
+    if [ -n "$(find "$p" -newer "$stamp" 2>/dev/null | head -n 1)" ]; then
+      printf '%s\n' "$p"
+    fi
+  done
+  return 0
+}
+
+# 启动应用并检查。$1 = .app 路径。结果写在 RUN_* 变量里。
+# 返回：0 数据进了保险箱；3 仍把主要数据写在外面；4 没法确认；
+#       5 沙盒应用，没有启动；6 已经在运行，没有启动
+run_app_caged() {
+  local app="$1" exe bin
+  RUN_NAME=$(basename "$app" .app)
+  RUN_MAJOR=""
+  RUN_MINOR=""
+  RUN_ID=$(defaults read "$app/Contents/Info" CFBundleIdentifier 2>/dev/null)
+  exe=$(defaults read "$app/Contents/Info" CFBundleExecutable 2>/dev/null)
+  bin="$app/Contents/MacOS/$exe"
+  case "$RUN_ID" in
+    ""|*[!A-Za-z0-9._-]*) die "读不到“$RUN_NAME”的应用标识，没有打开。" ;;
+  esac
+  if [ -z "$exe" ] || [ ! -x "$bin" ]; then
+    die "“$RUN_NAME”不完整，找不到可执行文件。"
+  fi
+
+  app_is_sandboxed "$app" && return 5
+  pgrep -f "$app/Contents/MacOS/" >/dev/null 2>&1 && return 6
+
+  RUN_DIR="$CAGE_MOUNT/Profiles/Apps/$RUN_ID"
+  mkdir -p "$RUN_DIR" || die "无法在保险箱里创建数据文件夹。"
+
+  local stamp="${TMPDIR:-/tmp}/cage-run-stamp.$$"
+  : > "$stamp"
+  sleep 1
+
+  env -u LC_ALL PATH="$ORIG_PATH" \
+    nohup "$bin" "--user-data-dir=$RUN_DIR" >/dev/null 2>&1 &
+
+  # 等 10 秒左右再下结论：应用可能先写保险箱、过几秒又去写外面。
+  # 一旦发现它往外面写主要数据，就不用再等了。
+  local i=0 ticks="${CAGE_VERIFY_TICKS:-20}"
+  while [ "$i" -lt "$ticks" ]; do
+    sleep 0.5
+    RUN_MAJOR=$(outside_touched "$RUN_ID" "$RUN_NAME" "$stamp" major)
+    [ -n "$RUN_MAJOR" ] && break
+    i=$((i + 1))
+  done
+  RUN_MINOR=$(outside_touched "$RUN_ID" "$RUN_NAME" "$stamp" minor)
+  local inside
+  inside=$(find "$RUN_DIR" -newer "$stamp" 2>/dev/null | head -n 1)
+  rm -f "$stamp"
+
+  [ -n "$RUN_MAJOR" ] && return 3
+  [ -n "$inside" ] && return 0
+  return 4
+}
+
+# 把检查结果写成给人看的话。$1 = run_app_caged 的返回值
+run_report() {
+  case "$1" in
+    0)
+      printf '“%s”已打开，它把数据存进了保险箱。\n\n以后都从 Cage 里打开它；用访达或程序坞直接打开的，数据会写在外面。' "$RUN_NAME"
+      [ -n "$RUN_MINOR" ] && printf '\n\n它另外在保险箱外写了少量缓存、日志或设置：\n%s' "$RUN_MINOR"
+      ;;
+    3)
+      printf '“%s”不认这个设置，仍然把数据写在保险箱外面，机主看得到：\n%s\n\n建议现在就退出它，不要在里面登录或处理敏感内容。\n它生成的文件，可以在保存或导出时手动选保险箱里的文件夹。' "$RUN_NAME" "$RUN_MAJOR"
+      ;;
+    5)
+      printf '没有打开“%s”：它是沙盒应用（通常来自 App Store），系统把它的数据固定放在保险箱外面，Cage 改不了。\n\n可以照常直接打开它用，但它的登录状态和记录不受保险箱保护。' "$RUN_NAME"
+      ;;
+    6)
+      printf '“%s”已经在运行。请先完全退出它（Command+Q），再从 Cage 里打开，否则设置不会生效。' "$RUN_NAME"
+      ;;
+    *)
+      printf '“%s”已打开，但没法确认它把数据存到了哪里：保险箱里给它准备的文件夹没有被写入，常见的外部位置也没看到变化。\n\n请按“没有受保护”对待，不要在里面登录或处理敏感内容。' "$RUN_NAME"
+      ;;
+  esac
+  return 0
+}
+
+cmd_run() {
+  need_macos
+  need_open
+  [ -n "${1:-}" ] || die "用法：cage run <应用名或 .app 路径>"
+  local app id rc
+  app=$(resolve_app "$1") || die "没找到应用：$1"
+  id=$(defaults read "$app/Contents/Info" CFBundleIdentifier 2>/dev/null)
+  case "$id" in
+    "$CG_BUNDLE_ID")   cmd_chatgpt; return ;;
+    com.google.Chrome) cmd_browser; return ;;
+  esac
+  say "正在打开，并检查它把数据写到了哪里…"
+  run_app_caged "$app"
+  rc=$?
+  say "$(run_report "$rc")"
+  [ "$rc" -eq 0 ]
+}
+
 # ------------------------------------------------------------- chatgpt
 # ChatGPT 桌面应用（2026 年 7 月起的新版，内含 Codex，bundle id com.openai.codex）
 # 默认把登录信息和记录写在主目录里：~/.codex 和 ~/Library/Application Support/Codex。
@@ -942,6 +1098,36 @@ gui_audit() {
   open -e "$report"
 }
 
+gui_run() {
+  local names="" app name
+  for app in "$CAGE_MOUNT/Applications"/*.app; do
+    [ -d "$app" ] || continue
+    name=$(basename "$app" .app)
+    case "$name" in
+      *"|"*) continue ;;
+    esac
+    names="$names${names:+|}$name"
+  done
+  if [ -z "$names" ]; then
+    gui_alert "保险箱里还没有应用。${NL}${NL}先把应用拖到 Cage 图标上搬进来，再回到这里打开。"
+    return 0
+  fi
+
+  local pick id rc
+  pick=$(gui_list "打开哪个应用？${NL}Cage 会试着让它把数据存进保险箱，然后告诉你成没成功。" "$names") || return 0
+  app="$CAGE_MOUNT/Applications/$pick.app"
+  [ -d "$app" ] || return 0
+  id=$(defaults read "$app/Contents/Info" CFBundleIdentifier 2>/dev/null)
+  case "$id" in
+    "$CG_BUNDLE_ID")   gui_chatgpt; return 0 ;;
+    com.google.Chrome) cmd_browser >/dev/null; return 0 ;;
+  esac
+  run_app_caged "$app"
+  rc=$?
+  gui_alert "$(run_report "$rc")"
+  return 0
+}
+
 gui_chatgpt() {
   find_chatgpt_app
   chatgpt_dirs
@@ -985,8 +1171,9 @@ gui_menu() {
     上锁)       gui_lock ;;
     打开文件夹) open "$CAGE_MOUNT" ;;
     *)
-      pick=$(gui_list "还要做什么？" "打开 ChatGPT 桌面应用（含 Codex）|用保险箱浏览器打开 ChatGPT|自动上锁设置|修改密码|给这台电脑体检") || return 0
+      pick=$(gui_list "还要做什么？" "打开 ChatGPT 桌面应用（含 Codex）|打开保险箱里的其他应用|用保险箱浏览器打开 ChatGPT|自动上锁设置|修改密码|给这台电脑体检") || return 0
       case "$pick" in
+        打开保险箱里的其他应用) gui_run ;;
         打开\ ChatGPT\ 桌面应用*) gui_chatgpt ;;
         用保险箱浏览器*) cmd_browser >/dev/null ;;
         自动上锁设置)    gui_autolock ;;
@@ -1099,7 +1286,7 @@ cmd_gui_drop() {
   [ -n "$bad" ] && msg="$msg${NL}${NL}下面这些没有处理成功，原处的文件没有动或没删掉，请检查：$bad"
   msg="$msg${NL}${NL}文件在保险箱的 Documents 里，应用在 Applications 里。"
   if [ "$apps" -gt 0 ]; then
-    msg="$msg${NL}${NL}注意：搬进来的只是应用本身。应用的登录状态和使用记录不存在应用里面，仍然留在保险箱外面，机主看得到。${NL}ChatGPT 请从“更多…”里的“打开 ChatGPT 桌面应用”启动，那样它的登录和 Codex 记录才会存进保险箱。其他应用请到它自己的设置里找有没有“数据存放位置”。"
+    msg="$msg${NL}${NL}注意：搬进来的只是应用本身。应用的登录状态和使用记录不存在应用里面，仍然留在保险箱外面，机主看得到。${NL}${NL}请从“更多…”里打开它们：ChatGPT 用“打开 ChatGPT 桌面应用”，其他用“打开保险箱里的其他应用”。Cage 会试着让应用把数据存进保险箱，并告诉你成没成功。"
   fi
   gui_alert "$msg"
 }
@@ -1118,6 +1305,7 @@ cage $VERSION — 只有你自己知道密码的加密保险箱
   cage open               打开保险箱（输入密码）
   cage close              上锁（加 --force 强制关闭占用的程序）
   cage browser [网址]     用保险箱里的资料启动 Chrome，默认打开 ChatGPT
+  cage run <应用>         打开任意应用，尝试让它把数据存进保险箱，并报告成没成功
   cage chatgpt            打开 ChatGPT 桌面应用（含 Codex），登录和记录存进保险箱
   cage codex [参数…]      运行 Codex 命令行，登录和会话记录存进保险箱
   cage chatgpt-seal       把保险箱外面残留的 ChatGPT / Codex 登录和记录封存进保险箱
@@ -1151,6 +1339,7 @@ main() {
     status)   cmd_status ;;
     passwd)   cmd_passwd ;;
     browser)  cmd_browser "$@" ;;
+    run)      cmd_run "$@" ;;
     chatgpt)  cmd_chatgpt ;;
     chatgpt-seal) cmd_chatgpt_seal ;;
     codex)    cmd_codex "$@" ;;

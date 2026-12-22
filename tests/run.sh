@@ -104,9 +104,13 @@ EOF
 
 stub defaults <<EOF
 #!/bin/bash
+# 假应用可以在 Contents 里放 id / exe 文件来指定自己的标识和可执行文件名
+d=\$(dirname "\$2")
 case "\$*" in
-  *"Contents/Info CFBundleIdentifier") cat "$STATE/bundle-id" 2>/dev/null || echo com.openai.codex ;;
-  *"Contents/Info CFBundleExecutable") echo ChatGPT ;;
+  *"Contents/Info CFBundleIdentifier")
+    if [ -f "\$d/id" ]; then cat "\$d/id"; else cat "$STATE/bundle-id" 2>/dev/null || echo com.openai.codex; fi ;;
+  *"Contents/Info CFBundleExecutable")
+    if [ -f "\$d/exe" ]; then cat "\$d/exe"; else echo ChatGPT; fi ;;
   *) exit 1 ;;
 esac
 EOF
@@ -115,8 +119,19 @@ stub pgrep <<EOF
 #!/bin/bash
 case "\$*" in
   *ChatGPT.app*) [ -f "$STATE/chatgpt-running" ] && exit 0 ;;
+  *Busy.app*) exit 0 ;;
 esac
 exit 1
+EOF
+
+stub codesign <<EOF
+#!/bin/bash
+for a; do
+  case "\$a" in
+    *Boxed.app) echo '<plist><dict><key>com.apple.security.app-sandbox</key><true/></dict></plist>' ;;
+  esac
+done
+exit 0
 EOF
 
 for name in open launchctl; do
@@ -497,6 +512,94 @@ check  "Codex 的数据目录在保险箱里" grep -qF "codex-cli home=$CGDIR/co
 refute "没装 codex 时报错" "$CAGE" codex
 "$CAGE" close >/dev/null
 refute "锁着时 cage codex 拒绝" env PATH="$TMP/cli:$PATH" "$CAGE" codex
+
+echo "== 从保险箱打开其他应用 =="
+"$CAGE" open >/dev/null
+APPS="$HOME/Cage/Applications"
+make_app() {
+  # $1 名字  $2 标识  之后从标准输入读可执行文件的内容
+  mkdir -p "$APPS/$1.app/Contents/MacOS"
+  echo "$2" > "$APPS/$1.app/Contents/id"
+  echo run > "$APPS/$1.app/Contents/exe"
+  cat > "$APPS/$1.app/Contents/MacOS/run"
+  chmod +x "$APPS/$1.app/Contents/MacOS/run"
+}
+# 听话的应用：把数据写进 --user-data-dir，另外写一点缓存
+make_app Good com.test.good <<EOF
+#!/bin/bash
+dir="\${1#--user-data-dir=}"
+echo x > "\$dir/Cookies"
+mkdir -p "$HOME/Library/Caches/com.test.good"; echo c > "$HOME/Library/Caches/com.test.good/c"
+EOF
+# 不听话的应用：无视参数，写在外面
+make_app Bad com.test.bad <<EOF
+#!/bin/bash
+mkdir -p "$HOME/Library/Application Support/com.test.bad"; echo x > "$HOME/Library/Application Support/com.test.bad/Cookies"
+EOF
+# 两头都写的应用
+make_app Both com.test.both <<EOF
+#!/bin/bash
+dir="\${1#--user-data-dir=}"
+echo x > "\$dir/Cookies"
+mkdir -p "$HOME/Library/Application Support/Both"; echo x > "$HOME/Library/Application Support/Both/db"
+EOF
+# 什么都不写的应用
+make_app Quiet com.test.quiet <<EOF
+#!/bin/bash
+exit 0
+EOF
+make_app Boxed com.test.boxed <<EOF
+#!/bin/bash
+echo launched > "$STATE/boxed-launched"
+EOF
+make_app Busy com.test.busy <<EOF
+#!/bin/bash
+echo launched > "$STATE/busy-launched"
+EOF
+
+out=$("$CAGE" run Good 2>&1); rc=$?
+check  "听话的应用：返回成功" test "$rc" -eq 0
+check  "听话的应用：报告数据进了保险箱" out_has "$out" "它把数据存进了保险箱"
+check  "听话的应用：数据确实在保险箱里" test -f "$HOME/Cage/Profiles/Apps/com.test.good/Cookies"
+check  "听话的应用：如实列出外面的缓存" out_has "$out" "Library/Caches/com.test.good"
+out=$("$CAGE" run Bad 2>&1); rc=$?
+check  "不听话的应用：返回失败" test "$rc" -ne 0
+check  "不听话的应用：报告仍写在外面" out_has "$out" "仍然把数据写在保险箱外面"
+check  "不听话的应用：列出写到了哪" out_has "$out" "Library/Application Support/com.test.bad"
+out=$("$CAGE" run Both 2>&1); rc=$?
+check  "两头都写的应用：算作没保护" test "$rc" -ne 0
+check  "两头都写的应用：按应用名也能发现" out_has "$out" "Library/Application Support/Both"
+out=$("$CAGE" run Quiet 2>&1); rc=$?
+check  "什么都不写的应用：不算成功" test "$rc" -ne 0
+check  "什么都不写的应用：报告没法确认" out_has "$out" "没法确认"
+out=$("$CAGE" run Boxed 2>&1)
+check  "沙盒应用：说明保护不了" out_has "$out" "沙盒应用"
+refute "沙盒应用：没有启动" test -e "$STATE/boxed-launched"
+out=$("$CAGE" run Busy 2>&1)
+check  "已在运行的应用：要求先退出" out_has "$out" "已经在运行"
+refute "已在运行的应用：没有再启动" test -e "$STATE/busy-launched"
+refute "找不到的应用报错" "$CAGE" run Nope
+check  "可以用完整路径指定" "$CAGE" run "$APPS/Good.app"
+: > "$STATE/calls"
+"$CAGE" run "$FAKE" >/dev/null 2>&1
+check  "ChatGPT 自动走专门的流程" grep -q "chatgpt-launch home=$CGDIR/codex-home" "$STATE/calls"
+
+answers "更多…" "打开保险箱里的其他应用" "Good" "好"
+check  "界面：打开听话的应用" "$CAGE" gui
+check  "界面：报告成功" dialog_has "它把数据存进了保险箱"
+check  "界面：列表里有搬进来的应用" dialog_has "Bad|Both"
+answers "更多…" "打开保险箱里的其他应用" "Bad" "好"
+"$CAGE" gui
+check  "界面：报告不听话的应用" dialog_has "建议现在就退出它"
+answers "更多…" "打开保险箱里的其他应用" "CANCEL"
+check  "界面：列表里点取消" "$CAGE" gui
+mv "$HOME/Cage/Applications" "$HOME/Cage/Applications.away"
+mkdir "$HOME/Cage/Applications"
+answers "更多…" "打开保险箱里的其他应用" "好"
+"$CAGE" gui
+check  "界面：保险箱里没有应用时给出指引" dialog_has "保险箱里还没有应用"
+"$CAGE" close >/dev/null
+refute "锁着时 cage run 拒绝" "$CAGE" run Good
 
 echo
 echo "通过 $PASS 项，失败 $FAIL 项"
