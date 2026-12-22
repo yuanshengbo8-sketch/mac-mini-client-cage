@@ -32,12 +32,17 @@ if [ -d "$DESKTOP" ]; then
   if osacompile -o "$DESKTOP/$APP_NAME" "$SRC/app/Cage.applescript"; then
     # 换成系统自带的锁图标，让它看起来像个保险箱而不是脚本。换不成也不影响使用。
     ICON="/System/Library/CoreServices/CoreTypes.bundle/Contents/Resources/LockedIcon.icns"
-    if [ -f "$ICON" ] && [ -f "$DESKTOP/$APP_NAME/Contents/Resources/applet.icns" ]; then
-      if cp "$ICON" "$DESKTOP/$APP_NAME/Contents/Resources/applet.icns" 2>/dev/null; then
-        # 改过应用里的文件后重新做一次本机签名，再碰一下应用让访达刷新图标
-        codesign --force --sign - "$DESKTOP/$APP_NAME" >/dev/null 2>&1 || true
-        touch "$DESKTOP/$APP_NAME"
+    # 能接收拖放的脚本应用，图标文件叫 droplet.icns；不能接收拖放的叫 applet.icns
+    CHANGED=0
+    for ICNS in droplet.icns applet.icns; do
+      if [ -f "$ICON" ] && [ -f "$DESKTOP/$APP_NAME/Contents/Resources/$ICNS" ]; then
+        cp "$ICON" "$DESKTOP/$APP_NAME/Contents/Resources/$ICNS" 2>/dev/null && CHANGED=1
       fi
+    done
+    if [ "$CHANGED" -eq 1 ]; then
+      # 改过应用里的文件后重新做一次本机签名，再碰一下应用让访达刷新图标
+      codesign --force --sign - "$DESKTOP/$APP_NAME" >/dev/null 2>&1 || true
+      touch "$DESKTOP/$APP_NAME"
     fi
     echo "桌面上多了一个应用：$APP_NAME"
   else

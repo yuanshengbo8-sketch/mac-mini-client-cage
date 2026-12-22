@@ -32,6 +32,7 @@ case "\$1" in
     mkdir -p "\$last"
     ;;
   attach)
+    if [ -f "\$STATE/attach-busy" ]; then echo "hdiutil: attach failed - Resource busy" >&2; exit 1; fi
     if [ -f "\$STATE/attach-broken" ]; then echo "hdiutil: attach failed - image not recognized" >&2; exit 1; fi
     if [ -f "\$STATE/wrong-password" ]; then echo "hdiutil: attach failed - Authentication error" >&2; exit 1; fi
     if has -stdinpass; then
@@ -126,7 +127,7 @@ case "\$all" in
   *"text items of"*)
     case "|\${pos[1]}|" in
       *"|\$line|"*) : ;;
-      *) echo "回答“\$line”不在选项里：\${pos[1]}" >> "\$STATE/stub-errors"; exit 1 ;;
+      *) echo "回答“\${line}”不在选项里：\${pos[1]}" >> "\$STATE/stub-errors"; exit 1 ;;
     esac
     ;;
 esac
@@ -395,6 +396,12 @@ answers "correct horse" "CANCEL"
 "$CAGE" gui
 check  "不是密码问题时显示系统的说法" dialog_has "image not recognized"
 rm "$STATE/attach-broken"
+touch "$STATE/attach-busy"
+answers "correct horse" "好"
+"$CAGE" gui
+check  "系统说映像正忙时，提示已在别处打开" dialog_has "别处打开"
+refute "这时不留下没加密的文件夹" test -d "$HOME/Cage"
+rm "$STATE/attach-busy"
 
 echo "== 图形界面：占用时上锁 =="
 answers "correct horse"; "$CAGE" gui
@@ -928,6 +935,11 @@ refute "令牌文件已删除" test -e "$CLDIR/oauth-token"
 refute "没装 claude 时报错" "$CAGE" claude
 "$CAGE" close >/dev/null
 refute "锁着时 cage claude 拒绝" env PATH="$TMP/cli:$PATH" "$CAGE" claude
+
+echo "== 写法检查 =="
+# macOS 自带的 bash 3.2 会把紧跟在变量名后面的中文字节也当成变量名，报 unbound variable 并中断。
+# 所以脚本里不允许出现 "$名字" 后面直接跟中文的写法，必须写成 "${名字}"。
+refute "变量名后面没有直接跟中文" env LC_ALL=C grep -nE '\$([A-Za-z_][A-Za-z0-9_]*|[0-9#?*@])[^[:print:][:space:]]' "$ROOT/cage" "$ROOT/install.sh" "$ROOT/tests/mac-smoke.sh"
 
 echo "== 测试和界面对得上 =="
 refute "所有回答都是对话框里真有的按钮或选项" test -s "$STATE/stub-errors"

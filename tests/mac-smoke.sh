@@ -62,7 +62,7 @@ case "\$all" in
   *"text items of"*)
     case "|\${pos[1]}|" in
       *"|\$line|"*) : ;;
-      *) echo "回答“\$line”不在选项里：\${pos[1]}" >> "\$STATE/stub-errors"; exit 1 ;;
+      *) echo "回答“\${line}”不在选项里：\${pos[1]}" >> "\$STATE/stub-errors"; exit 1 ;;
     esac
     ;;
 esac
@@ -118,6 +118,7 @@ answers "开始设置" "$PW1" "$PW1" "好"
 check  "映像已创建" test -d "$IMG"
 check  "保险箱挂在 ~/Cage" mounted
 enc=$(hdiutil isencrypted "$IMG" 2>&1)
+printf '%s\n' "$enc" | sed 's/^/      /'
 check  "映像确实是加密的" out_has "$enc" "encrypted: YES"
 check  "密钥长度 256 位" out_has "$enc" "256"
 check  "目录权限是 700" test "$(stat -f %Lp "$MNT")" = "700"
@@ -163,6 +164,7 @@ check  "拒绝搬保险箱文件本身" test -d "$IMG"
 echo "== 5. 有程序占用时上锁 =="
 tail -f "$MNT/Documents/note.txt" >/dev/null 2>&1 &
 TAILPID=$!
+disown "$TAILPID" 2>/dev/null
 sleep 1
 out=$("$CAGE" close 2>&1); rc=$?
 check  "普通上锁失败" test "$rc" -ne 0
@@ -194,14 +196,7 @@ if printf '%s' "$PW2" | hdiutil attach "$IMG" -stdinpass -nobrowse -mountpoint "
   "$CAGE" gui
   refute "没有被当成打开成功" mounted
   refute "没有留下没加密的 ~/Cage 文件夹" test -d "$MNT"
-  if dialog_has "别处打开"; then
-    note "界面提示了“已经在别处打开”。"
-  elif dialog_has "系统的说法"; then
-    note "系统直接报错，界面显示的是："
-    grep -F "系统的说法" "$STATE/dialogs" | sed 's/.*系统的说法：/         /' | cut -c1-200
-  else
-    FAIL=$((FAIL + 1)); echo "  失败  没有给出任何说明"
-  fi
+  check  "界面提示了“已经在别处打开”" dialog_has "别处打开"
   hdiutil detach "$BASE/other" >/dev/null 2>&1
   answers "$PW2" "CANCEL"
   "$CAGE" gui
@@ -241,10 +236,11 @@ APP="$SHOME/Desktop/Mac Mini Client Cage.app"
 check  "安装脚本成功" test "$rc" -eq 0
 check  "装好了 cage 命令" test -x "$SHOME/.local/bin/cage"
 check  "桌面应用已生成（AppleScript 能编译）" test -d "$APP"
-check  "应用里有可执行文件" test -x "$APP/Contents/MacOS/applet"
+ls "$APP/Contents/MacOS" "$APP/Contents/Resources" 2>&1 | sed 's/^/      /'
+check  "应用里有可执行文件" sh -c "test -x '$APP/Contents/MacOS/droplet' || test -x '$APP/Contents/MacOS/applet'"
 ICON="/System/Library/CoreServices/CoreTypes.bundle/Contents/Resources/LockedIcon.icns"
 if [ -f "$ICON" ]; then
-  check  "图标换成了锁" cmp -s "$ICON" "$APP/Contents/Resources/applet.icns"
+  check  "图标换成了锁" sh -c "cmp -s '$ICON' '$APP/Contents/Resources/droplet.icns' || cmp -s '$ICON' '$APP/Contents/Resources/applet.icns'"
 else
   note "这个系统版本没有自带的锁图标文件，应用用的是默认图标。"
 fi
