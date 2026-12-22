@@ -62,6 +62,16 @@ self_path() {
   printf '%s/%s\n' "$dir" "$(basename "$0")"
 }
 
+# 保险箱文件的真实路径（把路径里的符号链接解开），用来和别的真实路径比较
+image_abs() {
+  local d
+  if d=$(cd "$(dirname "$CAGE_IMAGE")" 2>/dev/null && pwd -P); then
+    printf '%s/%s\n' "$d" "$(basename "$CAGE_IMAGE")"
+  else
+    printf '%s\n' "$CAGE_IMAGE"
+  fi
+}
+
 save_config() {
   mkdir -p "$CONFIG_DIR"
   chmod 700 "$CONFIG_DIR"
@@ -359,7 +369,7 @@ cmd_adopt() {
     "$mnt"|"$mnt"/*) die "这个文件夹已经在保险箱里了。" ;;
   esac
   local img
-  img="$(cd "$(dirname "$CAGE_IMAGE")" 2>/dev/null && pwd -P)/$(basename "$CAGE_IMAGE")"
+  img=$(image_abs)
   case "$abs" in
     "$img"|"$img"/*) die "这是保险箱文件本身，不能搬。" ;;
   esac
@@ -1637,8 +1647,10 @@ put_in_cage() {
   esac
   [ "$abs" = "$home" ] && return 1
   [ "$parent" = "/" ] && return 1
+  local img
+  img=$(image_abs)
   case "$abs" in
-    "$CAGE_IMAGE"|"$CAGE_IMAGE"/*) return 1 ;;
+    "$CAGE_IMAGE"|"$CAGE_IMAGE"/*|"$img"|"$img"/*) return 1 ;;
   esac
 
   local folder="Documents"

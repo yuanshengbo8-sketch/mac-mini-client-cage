@@ -1,0 +1,38 @@
+# 每次推送后，在 GitHub 提供的真 Mac 上跑一遍测试。公开仓库不收费。
+# 结果在仓库页面的 Actions 标签里看。
+name: Mac 测试
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  mac:
+    runs-on: macos-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 系统版本
+        run: |
+          sw_vers
+          /bin/bash --version | head -n 1
+
+      - name: 用系统自带的 bash 检查语法
+        run: |
+          /bin/bash -n cage
+          /bin/bash -n install.sh
+          /bin/bash -n tests/run.sh
+          /bin/bash -n tests/mac-smoke.sh
+
+      - name: 模拟测试（假命令，系统自带的 bash）
+        if: always()
+        run: /bin/bash tests/run.sh
+
+      - name: 真机测试（真的加密、挂载、改密码、桌面应用）
+        if: always()
+        run: /bin/bash tests/mac-smoke.sh
