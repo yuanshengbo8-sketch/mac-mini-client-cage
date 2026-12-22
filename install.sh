@@ -30,6 +30,15 @@ if [ -d "$DESKTOP" ]; then
   rm -f "$DESKTOP/打开保险箱.command" "$DESKTOP/锁上保险箱.command" "$DESKTOP/保险箱浏览器.command"
   rm -rf "$DESKTOP/Cage 保险箱.app" "$DESKTOP/$APP_NAME"
   if osacompile -o "$DESKTOP/$APP_NAME" "$SRC/app/Cage.applescript"; then
+    # 换成系统自带的锁图标，让它看起来像个保险箱而不是脚本。换不成也不影响使用。
+    ICON="/System/Library/CoreServices/CoreTypes.bundle/Contents/Resources/LockedIcon.icns"
+    if [ -f "$ICON" ] && [ -f "$DESKTOP/$APP_NAME/Contents/Resources/applet.icns" ]; then
+      if cp "$ICON" "$DESKTOP/$APP_NAME/Contents/Resources/applet.icns" 2>/dev/null; then
+        # 改过应用里的文件后重新做一次本机签名，再碰一下应用让访达刷新图标
+        codesign --force --sign - "$DESKTOP/$APP_NAME" >/dev/null 2>&1 || true
+        touch "$DESKTOP/$APP_NAME"
+      fi
+    fi
     echo "桌面上多了一个应用：$APP_NAME"
   else
     echo "注意：桌面应用没生成成功，仍然可以在终端里用 cage 命令。" >&2
@@ -39,4 +48,4 @@ fi
 echo
 echo "下一步："
 echo "  双击桌面上的“Mac Mini Client Cage”，按提示设置只有你自己知道的密码。"
-echo "  以后把文件或应用拖到这个图标上，就会搬进保险箱；用完双击它，点“上锁”。"
+echo "  以后把文件或应用拖到这个图标上，就会搬进保险箱；用完双击它，选“上锁保险箱”。"

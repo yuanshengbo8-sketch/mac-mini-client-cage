@@ -2,13 +2,14 @@
 # Mac Mini Client Cage（命令名 cage）— 只有买家自己知道密码的加密保险箱（macOS）
 #
 # 原理：用 macOS 自带的 hdiutil 建一个 AES-256 加密磁盘映像。
-# 密码由 hdiutil 自己在终端里询问，本脚本从不读取、保存或传输密码。
+# 密码：终端命令里由 hdiutil 自己询问；图形界面里从对话框读进内存，再经管道交给 hdiutil。
+# 两种方式都不把密码写进文件、命令行参数或环境变量，也不传到别处。
 # 整个脚本只调用系统自带命令，不联网。
 
 set -u
 ORIG_PATH="$PATH"
 PATH="/usr/bin:/bin:/usr/sbin:/sbin"
-VERSION="0.5.0"
+VERSION="0.6.0"
 export LC_ALL="en_US.UTF-8"
 CAGE_GUI=0
 GUI_TITLE="Mac Mini Client Cage"
@@ -31,7 +32,7 @@ say()  { printf '%s\n' "$*"; }
 warn() { printf '注意：%s\n' "$*" >&2; }
 die() {
   printf '错误：%s\n' "$*" >&2
-  [ "$CAGE_GUI" -eq 1 ] && gui_alert "$*"
+  [ "$CAGE_GUI" -eq 1 ] && gui_alert "$*" stop
   exit 1
 }
 
@@ -72,12 +73,44 @@ save_config() {
   chmod 600 "$CONFIG_FILE"
 }
 
+# 本用户正在运行的进程里，有没有命令行包含这段文字的（按原样匹配，不当正则）
+proc_has() {
+  ps -xww -o command= 2>/dev/null | grep -F -- "$1" | grep -v "grep -F" | grep -q .
+}
+
 # 列出正在使用保险箱的进程（本用户的）
 cage_pids() {
-  ps -x -o pid=,command= 2>/dev/null \
-    | grep -F "$CAGE_MOUNT/" \
+  ps -xww -o pid=,command= 2>/dev/null \
+    | grep -F -- "$CAGE_MOUNT/" \
     | grep -v "grep -F" \
     | awk -v self="$$" '$1 != self { print $1 }'
+}
+
+# 这些进程属于哪些程序：给人看的名字，最多 5 个，用顿号隔开
+cage_busy_names() {
+  ps -xww -o pid=,command= 2>/dev/null \
+    | grep -F -- "$CAGE_MOUNT/" \
+    | grep -v "grep -F" \
+    | awk -v self="$$" '
+        $1 == self { next }
+        {
+          line = $0
+          sub(/^ *[0-9]+ +/, "", line)
+          i = index(line, ".app/")
+          if (i > 0) line = substr(line, 1, i - 1)
+          else { split(line, w, " "); line = w[1] }
+          n = split(line, parts, "/")
+          print parts[n]
+        }' \
+    | sort -u | head -n 5 \
+    | awk 'NR > 1 { printf "、" } { printf "%s", $0 }'
+}
+
+# 取出一个报错文件里的最后一行，并删掉这个文件
+last_line() {
+  [ -f "$1" ] || return 0
+  grep -v '^[[:space:]]*$' "$1" | tail -n 1
+  rm -f "$1"
 }
 
 # ---------------------------------------------------------------- init
@@ -127,14 +160,16 @@ make_folders() {
 }
 
 # 挂载映像。$1 = tty（hdiutil 自己在终端里问密码）或 stdin（从标准输入读密码）
-# 返回：0 成功，1 密码不对或映像损坏，2 挂载点被占用
+# 返回：0 成功，1 密码不对或映像损坏，2 挂载点被占用，3 映像已经在别处打开
+# stdin 方式失败时，系统的报错留在 $ATTACH_ERR_FILE 里，用 last_line 取。
+ATTACH_ERR_FILE="${TMPDIR:-/tmp}/cage-attach-err.$$"
 attach_image() {
   local mode="$1" rc=0
   mkdir -p "$CAGE_MOUNT" || return 2
   chmod 700 "$CAGE_MOUNT"
   [ -z "$(ls -A "$CAGE_MOUNT" 2>/dev/null)" ] || return 2
   if [ "$mode" = "stdin" ]; then
-    hdiutil attach "$CAGE_IMAGE" -stdinpass -mountpoint "$CAGE_MOUNT" -owners on -nobrowse >/dev/null 2>&1 || rc=1
+    hdiutil attach "$CAGE_IMAGE" -stdinpass -mountpoint "$CAGE_MOUNT" -owners on -nobrowse >/dev/null 2>"$ATTACH_ERR_FILE" || rc=1
   else
     hdiutil attach "$CAGE_IMAGE" -mountpoint "$CAGE_MOUNT" -owners on -nobrowse || rc=1
   fi
@@ -142,12 +177,20 @@ attach_image() {
     rmdir "$CAGE_MOUNT" 2>/dev/null
     return 1
   fi
+  rm -f "$ATTACH_ERR_FILE"
+  # hdiutil 说成功，不等于真的挂在了这里：映像如果已经在别处打开，它可能什么都不做也返回成功。
+  # 不复核的话，后面会把文件“搬进”一个没加密的普通文件夹。
+  if ! is_mounted; then
+    rmdir "$CAGE_MOUNT" 2>/dev/null
+    return 3
+  fi
   # 只有本用户能进这个目录
   chmod 700 "$CAGE_MOUNT" 2>/dev/null
   return 0
 }
 
 MOUNT_BUSY_MSG="里有东西，保险箱没法挂在这里。请先把里面的文件挪走。"
+ELSEWHERE_MSG="保险箱文件好像已经在别处打开了（比如在访达里双击过它）。请在访达左边栏找到名叫 Cage 的磁盘，点它旁边的推出按钮，然后再试一次。"
 
 cmd_open() {
   need_macos
@@ -164,6 +207,7 @@ cmd_open() {
   case $? in
     0) : ;;
     2) die "$CAGE_MOUNT $MOUNT_BUSY_MSG" ;;
+    3) die "$ELSEWHERE_MSG" ;;
     *) die "打开失败（密码不对，或者映像损坏）。" ;;
   esac
 
@@ -176,32 +220,33 @@ cmd_open() {
 
 # --------------------------------------------------------------- close
 
-# 上锁。$1 = 1 表示强制。返回：0 成功，1 有程序占用，2 强制也失败
+# 上锁。$1 = 0：只试着上锁，有程序占用就不动它们；
+#        $1 = 1：先请占用的程序退出，等 10 秒，还不行就强行关掉。
+# 返回：0 成功，1 有程序占用，2 强制也失败
 do_close() {
-  local force="$1" pids
+  local force="$1" pids i=0
   is_mounted || return 0
 
-  # 先请正在用保险箱的程序退出
+  if hdiutil detach "$CAGE_MOUNT" >/dev/null 2>&1; then
+    rmdir "$CAGE_MOUNT" 2>/dev/null
+    return 0
+  fi
+  [ "$force" -eq 1 ] || return 1
+
   pids=$(cage_pids)
   if [ -n "$pids" ]; then
     # shellcheck disable=SC2086
     kill -TERM $pids 2>/dev/null
-    local i=0
     while [ "$i" -lt 20 ] && [ -n "$(cage_pids)" ]; do
       sleep 0.5
       i=$((i + 1))
     done
   fi
-
-  if hdiutil detach "$CAGE_MOUNT" >/dev/null 2>&1; then
-    :
-  elif [ "$force" -eq 1 ]; then
+  if ! hdiutil detach "$CAGE_MOUNT" >/dev/null 2>&1; then
     pids=$(cage_pids)
     # shellcheck disable=SC2086
     [ -n "$pids" ] && kill -KILL $pids 2>/dev/null
     hdiutil detach "$CAGE_MOUNT" -force >/dev/null 2>&1 || return 2
-  else
-    return 1
   fi
   rmdir "$CAGE_MOUNT" 2>/dev/null
   return 0
@@ -211,7 +256,7 @@ FORCE_FAIL_MSG="强制上锁也失败了。请重启电脑，重启后保险箱�
 
 cmd_close() {
   need_macos
-  local force=0
+  local force=0 names
   [ "${1:-}" = "--force" ] && force=1
 
   if ! is_mounted; then
@@ -221,7 +266,10 @@ cmd_close() {
   do_close "$force"
   case $? in
     0) say "保险箱已上锁。" ;;
-    1) die "还有程序在用保险箱里的文件，没能上锁。关掉它们再试，或者运行：cage close --force" ;;
+    1)
+      names=$(cage_busy_names)
+      die "还有程序在用保险箱里的文件${names:+（$names）}，没能上锁。关掉它们再试；或者运行 cage close --force，它会直接关掉这些程序，没保存的内容会丢失。"
+      ;;
     *) die "$FORCE_FAIL_MSG" ;;
   esac
 }
@@ -310,6 +358,17 @@ cmd_adopt() {
   case "$abs" in
     "$mnt"|"$mnt"/*) die "这个文件夹已经在保险箱里了。" ;;
   esac
+  local img
+  img="$(cd "$(dirname "$CAGE_IMAGE")" 2>/dev/null && pwd -P)/$(basename "$CAGE_IMAGE")"
+  case "$abs" in
+    "$img"|"$img"/*) die "这是保险箱文件本身，不能搬。" ;;
+  esac
+  case "$img" in
+    "$abs"/*) die "保险箱文件就在这个文件夹里面，不能把它搬进保险箱。" ;;
+  esac
+  case "$mnt" in
+    "$abs"/*) die "保险箱就挂在这个文件夹里面，不能把它搬进保险箱。" ;;
+  esac
   case "$abs" in
     "$home"/?*) : ;;
     *) die "只能搬你自己主目录（$home）下面的文件夹。" ;;
@@ -343,8 +402,14 @@ cmd_release() {
     *) die "$link 没有指向保险箱。" ;;
   esac
   [ -d "$target" ] || die "保险箱里找不到：$target"
-  rm "$link" || die "删不掉链接：$link"
-  ditto "$target" "$link" || { ln -s "$target" "$link"; die "搬回失败，已恢复原样。"; }
+  # 先完整复制到旁边的临时名字，成功了才换掉链接；中途失败时链接和保险箱里的数据都不动
+  local tmp="$link.cage-restore.$$"
+  if ! ditto "$target" "$tmp"; then
+    rm -rf "$tmp"
+    die "搬回失败，什么都没有改动。数据仍在保险箱里：$target"
+  fi
+  rm "$link" || { rm -rf "$tmp"; die "删不掉链接：$link"; }
+  mv "$tmp" "$link" || die "已复制出来，但没能放回原位。数据在：$tmp"
   rm -rf "$target"
   say "已搬回：$link"
 }
@@ -397,11 +462,16 @@ cmd_autolock() {
 </plist>
 EOF
   launchctl bootout "gui/$(id -u)/$AGENT_LABEL" 2>/dev/null
-  launchctl bootstrap "gui/$(id -u)" "$AGENT_PLIST" \
-    || warn "定时任务没启动成功，重新登录一次系统后会生效。"
+  AUTOLOCK_PENDING=0
+  if ! launchctl bootstrap "gui/$(id -u)" "$AGENT_PLIST"; then
+    AUTOLOCK_PENDING=1
+    warn "定时任务这次没启动成功，重新登录一次系统后才会生效。"
+  fi
   say "已开启：键盘鼠标 $arg 分钟没有操作就自动上锁。"
   warn "自动上锁会强行关掉保险箱里正在运行的程序。如果你要让程序长时间无人值守地跑，请把分钟数设长，或者关闭自动上锁。"
 }
+
+AUTOLOCK_PENDING=0
 
 idle_seconds() {
   ioreg -c IOHIDSystem 2>/dev/null \
@@ -415,7 +485,7 @@ cmd_watchdog() {
   idle=$(idle_seconds)
   if [ "$idle" -ge $((CAGE_IDLE_MIN * 60)) ]; then
     cmd_close --force >/dev/null 2>&1
-    osascript -e 'display notification "长时间没有操作，保险箱已自动上锁。" with title "Cage"' >/dev/null 2>&1
+    gui_notify "长时间没有操作，保险箱已自动上锁。"
   fi
   return 0
 }
@@ -533,7 +603,7 @@ cmd_audit() {
       if [ "$perm" = "700" ]; then
         ok "保险箱打开着，目录权限只允许你自己进入。"
       else
-        note "保险箱目录权限是 $perm，不是 700。运行 cage close 再 cage open 可修复。"
+        note "保险箱目录权限是 $perm，不是 700。上锁后重新打开一次可以修复。"
       fi
     else
       ok "保险箱现在是锁着的。"
@@ -548,22 +618,22 @@ cmd_audit() {
   if [ -n "$outside" ]; then
     note "保险箱外面有 ChatGPT / Codex 的登录信息或记录，机主看得到："
     printf '%s\n' "$outside" | sed 's/^/         /'
-    info "处理办法：退出 ChatGPT，从 Cage 的“更多…”里打开 ChatGPT 桌面应用并选“封存进保险箱”，或运行 cage chatgpt-seal。"
+    info "处理办法：退出 ChatGPT，双击保险箱图标，选“$M_CHATGPT”，按提示选“封存后打开”。"
   else
     ok "保险箱外面没有发现 ChatGPT / Codex 的登录信息或记录。"
   fi
 
-  say "8b. 保险箱外面的 Claude 数据"
+  say "9. 保险箱外面的 Claude 数据"
   outside=$(outside_claude_items)
   if [ -n "$outside" ]; then
     note "保险箱外面有 Claude 的登录信息或记录，机主看得到："
     printf '%s\n' "$outside" | sed 's/^/         /'
-    info "处理办法：退出 Claude，从 Cage 的“更多…”里打开 Claude 桌面应用并选“封存进保险箱”，或运行 cage claude-seal。"
+    info "处理办法：退出 Claude，双击保险箱图标，选“$M_CLAUDE”，按提示选“封存后打开”。"
   else
     ok "保险箱外面没有发现 Claude 的登录信息或记录。"
   fi
 
-  say "9. Chrome 有没有被统一管理"
+  say "10. Chrome 有没有被统一管理"
   if ls "/Library/Managed Preferences/com.google.Chrome.plist" "/Library/Managed Preferences"/*/com.google.Chrome.plist >/dev/null 2>&1; then
     note "这台电脑给 Chrome 设了管理策略。管理员可以用它给所有 Chrome（包括保险箱浏览器）强制安装扩展。"
     info "请在保险箱浏览器里打开 chrome://policy 和 chrome://extensions，确认没有你不认识的项目。"
@@ -571,7 +641,7 @@ cmd_audit() {
     ok "没有发现针对 Chrome 的管理策略。"
   fi
 
-  say "10. 系统保护"
+  say "11. 系统保护"
   if csrutil status 2>/dev/null | grep -q 'enabled'; then
     ok "系统完整性保护（SIP）是开着的。"
   else
@@ -689,7 +759,7 @@ run_app_caged() {
   fi
 
   app_is_sandboxed "$app" && return 5
-  pgrep -f "$app/Contents/MacOS/" >/dev/null 2>&1 && return 6
+  proc_has "$app/Contents/MacOS/" && return 6
 
   RUN_DIR="$CAGE_MOUNT/Profiles/Apps/$RUN_ID"
   mkdir -p "$RUN_DIR" || die "无法在保险箱里创建数据文件夹。"
@@ -724,17 +794,17 @@ run_app_caged() {
 run_report() {
   case "$1" in
     0)
-      printf '“%s”已打开，它把数据存进了保险箱。\n\n以后都从 Cage 里打开它；用访达或程序坞直接打开的，数据会写在外面。' "$RUN_NAME"
+      printf '“%s”已打开，它把数据存进了保险箱。\n\n以后都从保险箱菜单里打开它；用访达或程序坞直接打开的，数据会写在外面。' "$RUN_NAME"
       [ -n "$RUN_MINOR" ] && printf '\n\n它另外在保险箱外写了少量缓存、日志或设置：\n%s' "$RUN_MINOR"
       ;;
     3)
       printf '“%s”不认这个设置，仍然把数据写在保险箱外面，机主看得到：\n%s\n\n建议现在就退出它，不要在里面登录或处理敏感内容。\n它生成的文件，可以在保存或导出时手动选保险箱里的文件夹。' "$RUN_NAME" "$RUN_MAJOR"
       ;;
     5)
-      printf '没有打开“%s”：它是沙盒应用（通常来自 App Store），系统把它的数据固定放在保险箱外面，Cage 改不了。\n\n可以照常直接打开它用，但它的登录状态和记录不受保险箱保护。' "$RUN_NAME"
+      printf '没有打开“%s”：它是沙盒应用（通常来自 App Store），系统把它的数据固定放在保险箱外面，这里改不了。\n\n可以照常直接打开它用，但它的登录状态和记录不受保险箱保护。' "$RUN_NAME"
       ;;
     6)
-      printf '“%s”已经在运行。请先完全退出它（Command+Q），再从 Cage 里打开，否则设置不会生效。' "$RUN_NAME"
+      printf '“%s”已经在运行。请先完全退出它（Command+Q），再从保险箱菜单里打开，否则设置不会生效。' "$RUN_NAME"
       ;;
     *)
       printf '“%s”已打开，但没法确认它把数据存到了哪里：保险箱里给它准备的文件夹没有被写入，常见的外部位置也没看到变化。\n\n请按“没有受保护”对待，不要在里面登录或处理敏感内容。' "$RUN_NAME"
@@ -831,12 +901,38 @@ outside_chatgpt_items() {
 
 # 有没有任何 ChatGPT 应用在运行（不管数据存在哪）
 chatgpt_running() {
-  pgrep -f "ChatGPT.app/Contents/MacOS/" >/dev/null 2>&1
+  proc_has "ChatGPT.app/Contents/MacOS/"
 }
 
 # 保险箱版的 ChatGPT 是不是已经开着
 chatgpt_caged_running() {
-  ps -x -o command= 2>/dev/null | grep -F -- "--user-data-dir=$CG_DATA" | grep -v "grep -F" | grep -q .
+  proc_has "--user-data-dir=$CG_DATA"
+}
+
+still_open_msg() {
+  printf '用普通方式打开的 %s 还开着。请先完全退出它（按 Command+Q），再从这里打开。' "$1"
+}
+
+# 启动后核对数据写到了哪。
+# $1 保险箱里给它的数据目录，$2 它在保险箱外的默认数据目录，$3 启动前建的时间戳文件
+# 返回：0 写进了保险箱；3 没看到它往保险箱里写；4 它仍在往外面的默认目录写（目录在 VERIFY_OUTSIDE 里）
+# 要等满 10 秒左右再下结论：应用可能先写保险箱，过几秒又去写外面。
+VERIFY_OUTSIDE=""
+verify_redirect() {
+  local inside="$1" outside="$2" stamp="$3" i=0 hit="" ticks="${CAGE_VERIFY_TICKS:-20}"
+  VERIFY_OUTSIDE=""
+  while [ "$i" -lt "$ticks" ]; do
+    sleep 0.5
+    if [ -e "$outside" ] && [ -n "$(find "$outside" -newer "$stamp" 2>/dev/null | head -n 1)" ]; then
+      VERIFY_OUTSIDE="$outside"
+      break
+    fi
+    i=$((i + 1))
+  done
+  hit=$(find "$inside" -newer "$stamp" 2>/dev/null | head -n 1)
+  [ -n "$VERIFY_OUTSIDE" ] && return 4
+  [ -n "$hit" ] || return 3
+  return 0
 }
 
 # 把保险箱外面的登录信息和记录搬进保险箱的 Documents 留档，并从外面删掉。
@@ -873,13 +969,14 @@ seal_outside_chatgpt() {
   seal_items "ChatGPT" "$(outside_chatgpt_items)"
 }
 
-# 启动 ChatGPT，数据写进保险箱。
-# 返回：0 已确认数据写进了保险箱，3 启动了但没检测到数据写进保险箱
+# 启动 ChatGPT，数据写进保险箱。返回值见 verify_redirect。
+# 核对的是没有官方文档的那一半（网页登录状态、Cookie）：它该写进 $CG_DATA，
+# 不该再写 ~/Library/Application Support/Codex。CODEX_HOME 是官方变量，不靠这里核对。
 launch_chatgpt() {
   chatgpt_dirs
   mkdir -p "$CG_HOME" "$CG_DATA" || die "无法在保险箱里创建 ChatGPT 的数据文件夹。"
 
-  local stamp="${TMPDIR:-/tmp}/cage-chatgpt-stamp.$$"
+  local stamp="${TMPDIR:-/tmp}/cage-chatgpt-stamp.$$" rc
   : > "$stamp"
   sleep 1
 
@@ -889,20 +986,13 @@ launch_chatgpt() {
     CODEX_HOME="$CG_HOME" CODEX_ELECTRON_USER_DATA_PATH="$CG_DATA" \
     nohup "$CG_BIN" "--user-data-dir=$CG_DATA" >/dev/null 2>&1 &
 
-  # 最多等 20 秒（CAGE_VERIFY_TICKS 以半秒为单位，测试时用来缩短等待）
-  local i=0 hit="" ticks="${CAGE_VERIFY_TICKS:-40}"
-  while [ "$i" -lt "$ticks" ]; do
-    hit=$(find "$CG_DATA" "$CG_HOME" -newer "$stamp" 2>/dev/null | head -n 1)
-    [ -n "$hit" ] && break
-    sleep 0.5
-    i=$((i + 1))
-  done
+  verify_redirect "$CG_DATA" "$HOME/Library/Application Support/Codex" "$stamp"
+  rc=$?
   rm -f "$stamp"
-  [ -n "$hit" ] || return 3
-  return 0
+  return "$rc"
 }
 
-REDIRECT_FAIL_MSG="ChatGPT 打开了，但没有检测到它把数据写进保险箱。这个版本可能不再支持改存位置。请先不要登录，直接退出，改用“保险箱浏览器”。"
+REDIRECT_FAIL_MSG="ChatGPT 打开了，但没有检测到它把数据写进保险箱。这个版本可能不再支持改存位置。请先不要登录，直接退出，改用菜单里的“保险箱浏览器（Chrome）”。"
 
 cmd_chatgpt() {
   need_macos
@@ -913,17 +1003,21 @@ cmd_chatgpt() {
     say "保险箱版的 ChatGPT 已经开着了。"
     return 0
   fi
+  chatgpt_running && die "$(still_open_msg ChatGPT)"
   if [ -n "$(outside_chatgpt_items)" ]; then
     warn "保险箱外面留着 ChatGPT / Codex 的登录信息或记录（以前用普通方式打开时留下的）。"
-    warn "机主能看到它们。退出 ChatGPT 后运行 cage chatgpt-seal 可以把它们封存进保险箱。"
+    warn "机主能看到它们。运行 cage chatgpt-seal 可以把它们封存进保险箱。"
   fi
-  say "正在打开 ChatGPT，并确认它把数据写进保险箱…"
-  if launch_chatgpt; then
-    say "ChatGPT 已打开。这个窗口的登录信息和 Codex 记录存在保险箱里：$CAGE_MOUNT/Profiles/ChatGPT"
-    say "提醒：用普通方式（访达、程序坞）打开的 ChatGPT 不在保险箱里。"
-  else
-    die "$REDIRECT_FAIL_MSG"
-  fi
+  say "正在打开 ChatGPT，并确认它把数据写进保险箱（约 10 秒）…"
+  launch_chatgpt
+  case $? in
+    0)
+      say "ChatGPT 已打开。这个窗口的登录信息和 Codex 记录存在保险箱里：$CAGE_MOUNT/Profiles/ChatGPT"
+      say "提醒：用普通方式（访达、程序坞）打开的 ChatGPT 不在保险箱里。"
+      ;;
+    4) die "$REDIRECT_FAIL_MSG${NL}它写到了：$VERIFY_OUTSIDE" ;;
+    *) die "$REDIRECT_FAIL_MSG" ;;
+  esac
 }
 
 cmd_chatgpt_seal() {
@@ -1013,7 +1107,8 @@ find_claude_app() {
 }
 
 # 列出保险箱外面现存的 Claude 登录信息和记录（每行一个路径）。
-# 只列含登录信息或对话内容的；设置、插件、技能这些不动。
+# 只列含登录信息或对话内容的。~/.claude 里的设置、插件、技能不动；
+# 但桌面应用的整个数据目录（含它的设置和扩展）和 ~/Claude 里它生成的文件会一起列出来。
 outside_claude_items() {
   local p
   for p in \
@@ -1036,22 +1131,26 @@ outside_claude_items() {
   return 0
 }
 
-claude_running() {
-  pgrep -f "Claude.app/Contents/MacOS/" >/dev/null 2>&1
+# 有没有任何 Claude 桌面应用在运行（不管数据存在哪）
+claude_app_running() {
+  proc_has "Claude.app/Contents/MacOS/"
+}
+
+# 有没有 Claude Code 命令行在运行
+claude_cli_running() {
+  pgrep -x claude >/dev/null 2>&1
 }
 
 claude_caged_running() {
-  ps -x -o command= 2>/dev/null | grep -F -- "--user-data-dir=$CL_DATA" | grep -v "grep -F" | grep -q .
+  proc_has "--user-data-dir=$CL_DATA"
 }
 
-# 启动 Claude 桌面应用，数据写进保险箱。
-# 返回：0 已确认；3 没检测到数据写进保险箱；4 它仍在往保险箱外的默认位置写
-CL_OUTSIDE=""
+# 启动 Claude 桌面应用，数据写进保险箱。返回值见 verify_redirect。
 launch_claude() {
   claude_dirs
   mkdir -p "$CL_DATA" "$CL_CONFIG" "$CL_TMP" || die "无法在保险箱里创建 Claude 的数据文件夹。"
 
-  local stamp="${TMPDIR:-/tmp}/cage-claude-stamp.$$"
+  local stamp="${TMPDIR:-/tmp}/cage-claude-stamp.$$" rc
   : > "$stamp"
   sleep 1
 
@@ -1061,22 +1160,13 @@ launch_claude() {
     CLAUDE_CONFIG_DIR="$CL_CONFIG" CLAUDE_CODE_TMPDIR="$CL_TMP" \
     nohup "$CL_BIN" "--user-data-dir=$CL_DATA" >/dev/null 2>&1 &
 
-  local i=0 hit="" ticks="${CAGE_VERIFY_TICKS:-20}"
-  CL_OUTSIDE=""
-  while [ "$i" -lt "$ticks" ]; do
-    sleep 0.5
-    CL_OUTSIDE=$(outside_touched "$CL_BUNDLE_ID" "Claude" "$stamp" major)
-    [ -n "$CL_OUTSIDE" ] && break
-    i=$((i + 1))
-  done
-  hit=$(find "$CL_DATA" -newer "$stamp" 2>/dev/null | head -n 1)
+  verify_redirect "$CL_DATA" "$HOME/Library/Application Support/Claude" "$stamp"
+  rc=$?
   rm -f "$stamp"
-  [ -n "$CL_OUTSIDE" ] && return 4
-  [ -n "$hit" ] || return 3
-  return 0
+  return "$rc"
 }
 
-CL_FAIL_MSG="Claude 打开了，但它没有把数据写进保险箱，这个版本可能不再支持改存位置。请先不要登录，直接退出，改用“保险箱浏览器”打开 claude.ai。"
+CL_FAIL_MSG="Claude 打开了，但它没有把数据写进保险箱，这个版本可能不再支持改存位置。请先不要登录，直接退出，改用菜单里的“保险箱浏览器（Chrome）”打开 claude.ai。"
 CL_LOGOUT_HINT="Claude Code 的登录令牌存在系统钥匙串里，封存不了。如果以前在普通终端里登录过 Claude Code，请在那里运行一次 claude /logout。"
 
 cmd_claude_app() {
@@ -1088,18 +1178,19 @@ cmd_claude_app() {
     say "保险箱版的 Claude 已经开着了。"
     return 0
   fi
+  claude_app_running && die "$(still_open_msg Claude)"
   if [ -n "$(outside_claude_items)" ]; then
     warn "保险箱外面留着 Claude 的登录信息或记录（以前用普通方式打开时留下的），机主能看到。"
-    warn "退出 Claude 后运行 cage claude-seal 可以把它们封存进保险箱。"
+    warn "运行 cage claude-seal 可以把它们封存进保险箱。"
   fi
-  say "正在打开 Claude，并确认它把数据写进保险箱…"
+  say "正在打开 Claude，并确认它把数据写进保险箱（约 10 秒）…"
   launch_claude
   case $? in
     0)
       say "Claude 已打开。这个窗口的登录信息和本地会话记录存在保险箱里：$CAGE_MOUNT/Profiles/Claude"
       say "提醒：用普通方式（访达、程序坞）打开的 Claude 不在保险箱里。"
       ;;
-    4) die "$CL_FAIL_MSG${NL}它写到了：$CL_OUTSIDE" ;;
+    4) die "$CL_FAIL_MSG${NL}它写到了：$VERIFY_OUTSIDE" ;;
     *) die "$CL_FAIL_MSG" ;;
   esac
 }
@@ -1111,11 +1202,13 @@ cmd_claude_seal() {
     say "保险箱外面没有 Claude 的登录信息或记录。"
     return 0
   fi
-  claude_running && die "请先完全退出 Claude（Command+Q），再运行一次。"
+  claude_app_running && die "请先完全退出 Claude（Command+Q），再运行一次。"
+  claude_cli_running && die "Claude Code 还在终端里运行。请先退出它，再运行一次。"
   local dest
   if dest=$(seal_items "Claude" "$(outside_claude_items)"); then
     say "已封存到：$dest"
     say "外面的那份已删除。普通方式打开的 Claude 会变成未登录。"
+    say "一起搬走的还有 Claude 桌面应用原来的设置和扩展、“Claude”文件夹里它生成的文件。Claude Code 的设置、插件和技能没有动。"
     say "$CL_LOGOUT_HINT"
   else
     die "有些内容没能搬进保险箱，仍留在外面。已搬的在：$dest"
@@ -1164,36 +1257,58 @@ cmd_claude_token() {
 # ----------------------------------------------------------------- gui
 # 图形界面：所有对话框都由 osascript 弹出。
 # 密码从对话框读进 shell 变量，再经管道交给 hdiutil，不出现在命令行参数里，也不落盘。
+# 对话框里的文字全部作为参数（argv）传给 osascript，不拼进脚本，文件名里有引号也不会出事。
 
-# 按钮对话框。$1 文字，$2 用 | 分隔的按钮（第一个是取消键），$3 默认按钮
+# 菜单项的名字。别处的提示文字也引用它们，改名只改这里。
+M_LOCK="上锁保险箱"
+M_FOLDER="打开保险箱文件夹"
+M_CHATGPT="打开 ChatGPT（含 Codex）"
+M_CLAUDE="打开 Claude"
+M_APPS="打开其他应用…"
+M_BROWSER="保险箱浏览器（Chrome）"
+M_AUTOLOCK="设置：自动上锁"
+M_PASSWD="设置：修改密码"
+M_AUDIT="给这台电脑体检"
+
+# 按钮对话框。$1 文字，$2 用 | 分隔的按钮（最多 3 个），$3 默认按钮，
+# $4 = 1 表示第一个按钮是取消键（按 Esc 也算），$5 图标：stop / caution / note，可不写
 # 输出被点的按钮；点取消时返回非 0
+gui_dialog() {
+  local line='set r to display dialog (item 1 of argv) buttons btns default button (item 3 of argv)'
+  [ "${4:-0}" = "1" ] && line="$line cancel button (item 1 of btns)"
+  line="$line with title (item 4 of argv)"
+  case "${5:-}" in
+    stop|caution|note) line="$line with icon $5" ;;
+  esac
+  osascript \
+    -e 'on run argv' \
+    -e 'set AppleScript'"'"'s text item delimiters to "|"' \
+    -e 'set btns to text items of (item 2 of argv)' \
+    -e 'activate' \
+    -e "$line" \
+    -e 'return button returned of r' \
+    -e 'end run' \
+    "$1" "$2" "$3" "$GUI_TITLE" 2>/dev/null
+}
+
+# 带取消键的按钮对话框。$1 文字，$2 按钮（第一个是取消键），$3 默认按钮，$4 图标
 gui_buttons() {
-  osascript \
-    -e 'on run argv' \
-    -e 'set AppleScript'"'"'s text item delimiters to "|"' \
-    -e 'set btns to text items of (item 2 of argv)' \
-    -e 'activate' \
-    -e 'set r to display dialog (item 1 of argv) buttons btns default button (item 3 of argv) cancel button (item 1 of btns) with title (item 4 of argv)' \
-    -e 'return button returned of r' \
-    -e 'end run' \
-    "$1" "$2" "$3" "$GUI_TITLE" 2>/dev/null
+  gui_dialog "$1" "$2" "$3" 1 "${4:-}"
 }
 
-# 没有取消键的按钮对话框。$1 文字，$2 按钮，$3 默认按钮
-gui_choice() {
-  osascript \
-    -e 'on run argv' \
-    -e 'set AppleScript'"'"'s text item delimiters to "|"' \
-    -e 'set btns to text items of (item 2 of argv)' \
-    -e 'activate' \
-    -e 'set r to display dialog (item 1 of argv) buttons btns default button (item 3 of argv) with title (item 4 of argv)' \
-    -e 'return button returned of r' \
-    -e 'end run' \
-    "$1" "$2" "$3" "$GUI_TITLE" 2>/dev/null
-}
-
+# 只有一个“好”的提示框。$1 文字，$2 图标
 gui_alert() {
-  gui_choice "$1" "好" "好" >/dev/null
+  gui_dialog "$1" "好" "好" 0 "${2:-}" >/dev/null
+}
+
+# 屏幕右上角的通知，不打断正在做的事
+gui_notify() {
+  osascript \
+    -e 'on run argv' \
+    -e 'display notification (item 1 of argv) with title (item 2 of argv)' \
+    -e 'end run' \
+    "$1" "$GUI_TITLE" >/dev/null 2>&1
+  return 0
 }
 
 # 密码框。$1 提示文字。输出密码；点取消时返回非 0
@@ -1207,18 +1322,19 @@ gui_password() {
     "$1" "取消" "确定" "$GUI_TITLE" 2>/dev/null
 }
 
-# 列表选择。$1 提示文字，$2 用 | 分隔的选项。输出选中的一项；取消时返回非 0
+# 列表选择。$1 提示文字，$2 用 | 分隔的选项，$3 确定键的名字，$4 取消键的名字
+# 输出选中的一项；取消时返回非 0。不预选任何一项，所以按回车不会误操作。
 gui_list() {
   osascript \
     -e 'on run argv' \
     -e 'set AppleScript'"'"'s text item delimiters to "|"' \
     -e 'set opts to text items of (item 2 of argv)' \
     -e 'activate' \
-    -e 'set r to choose from list opts with prompt (item 1 of argv) with title (item 3 of argv)' \
+    -e 'set r to choose from list opts with prompt (item 1 of argv) with title (item 3 of argv) OK button name (item 4 of argv) cancel button name (item 5 of argv)' \
     -e 'if r is false then error number -128' \
     -e 'return item 1 of r' \
     -e 'end run' \
-    "$1" "$2" "$GUI_TITLE" 2>/dev/null
+    "$1" "$2" "$GUI_TITLE" "${3:-确定}" "${4:-取消}" 2>/dev/null
 }
 
 # 让用户设一个新密码（输两次）。输出密码；取消时返回非 0
@@ -1243,35 +1359,49 @@ gui_setup() {
   local text="第一次使用，需要创建保险箱并设置密码。${NL}${NL}请记住三件事：${NL}1. 密码只有你自己知道。忘了就永远打不开，没有人能帮你找回。${NL}2. 不要把密码告诉任何人，包括机主和客服。${NL}3. 不要把密码存在这台电脑上。"
   gui_buttons "$text" "取消|开始设置" "开始设置" >/dev/null || return 1
 
-  local pw
+  local pw err errf="${TMPDIR:-/tmp}/cage-create-err.$$"
   pw=$(gui_new_password "设置保险箱密码") || return 1
 
-  printf '%s' "$pw" | hdiutil create -type SPARSEBUNDLE -fs APFS -volname Cage \
-    -size 50g -encryption AES-256 -stdinpass "$CAGE_IMAGE" >/dev/null 2>&1 \
-    || die "创建保险箱失败。"
+  if ! printf '%s' "$pw" | hdiutil create -type SPARSEBUNDLE -fs APFS -volname Cage \
+    -size 50g -encryption AES-256 -stdinpass "$CAGE_IMAGE" >/dev/null 2>"$errf"; then
+    err=$(last_line "$errf")
+    die "创建保险箱失败。${err:+${NL}${NL}系统的说法：$err}"
+  fi
+  rm -f "$errf"
   save_config
 
   printf '%s' "$pw" | attach_image stdin
   case $? in
     0) : ;;
     2) die "$CAGE_MOUNT $MOUNT_BUSY_MSG" ;;
-    *) die "保险箱已创建，但没能打开。请再双击一次 Cage。" ;;
+    3) die "$ELSEWHERE_MSG" ;;
+    *)
+      err=$(last_line "$ATTACH_ERR_FILE")
+      die "保险箱已创建，但没能打开。请再双击一次桌面上的保险箱图标。${err:+${NL}${NL}系统的说法：$err}"
+      ;;
   esac
   make_folders
-  gui_alert "保险箱建好了，现在是打开状态。${NL}${NL}· 把文件或应用拖到 Cage 图标上，就会搬进保险箱。${NL}· 用完双击 Cage，点“上锁”。"
+  gui_alert "保险箱建好了，现在是打开状态。${NL}${NL}· 把文件或应用拖到桌面上的保险箱图标（$GUI_TITLE）上，就会搬进保险箱。${NL}· 用完双击这个图标，选“$M_LOCK”。"
   return 0
 }
 
 # 问密码并打开。成功返回 0；用户取消返回 1
 gui_unlock() {
-  local pw rc
+  local pw rc err prompt="输入保险箱密码："
   while :; do
-    pw=$(gui_password "输入保险箱密码：") || return 1
+    pw=$(gui_password "$prompt") || return 1
     printf '%s' "$pw" | attach_image stdin
     rc=$?
-    [ "$rc" -eq 0 ] && return 0
-    [ "$rc" -eq 2 ] && die "$CAGE_MOUNT $MOUNT_BUSY_MSG"
-    gui_buttons "密码不对。" "取消|再试一次" "再试一次" >/dev/null || return 1
+    case "$rc" in
+      0) return 0 ;;
+      2) die "$CAGE_MOUNT $MOUNT_BUSY_MSG" ;;
+      3) die "$ELSEWHERE_MSG" ;;
+    esac
+    err=$(last_line "$ATTACH_ERR_FILE")
+    case "$err" in
+      ""|*uthenticat*) prompt="密码不对，请再输一次：" ;;
+      *) prompt="没能打开。系统的说法：$err${NL}${NL}多半是密码不对；如果确定没输错，可能是保险箱文件坏了。再输一次密码：" ;;
+    esac
   done
 }
 
@@ -1282,7 +1412,9 @@ gui_lock() {
     1) : ;;
     *) die "$FORCE_FAIL_MSG" ;;
   esac
-  gui_buttons "还有程序在用保险箱里的文件。${NL}${NL}强制上锁会直接关掉这些程序，没保存的内容会丢失。" "取消|强制上锁" "取消" >/dev/null || return 1
+  local names
+  names=$(cage_busy_names)
+  gui_buttons "还有程序在用保险箱里的文件${names:+：$names}。${NL}${NL}可以先自己把它们关掉，再来上锁。${NL}“关掉并上锁”会直接关掉这些程序，没保存的内容会丢失。" "取消|关掉并上锁" "取消" caution >/dev/null || return 1
   do_close 1 || die "$FORCE_FAIL_MSG"
   gui_alert "保险箱已上锁。"
 }
@@ -1291,12 +1423,17 @@ gui_autolock() {
   local now="关闭"
   [ "$CAGE_IDLE_MIN" -gt 0 ] 2>/dev/null && [ -f "$AGENT_PLIST" ] && now="$CAGE_IDLE_MIN 分钟"
   local pick
-  pick=$(gui_list "键盘鼠标多久没有操作就自动上锁？${NL}现在的设置：$now${NL}${NL}自动上锁会强行关掉保险箱里正在运行的程序。" "关闭|15 分钟|30 分钟|60 分钟|120 分钟") || return 0
+  pick=$(gui_list "键盘鼠标多久没有操作就自动上锁？${NL}现在的设置：$now${NL}${NL}自动上锁会直接关掉保险箱里正在运行的程序。" "关闭|15 分钟|30 分钟|60 分钟|120 分钟") || return 0
+  AUTOLOCK_PENDING=0
   case "$pick" in
     关闭) cmd_autolock off >/dev/null 2>&1 ;;
     *)    cmd_autolock "${pick%% *}" >/dev/null 2>&1 ;;
   esac
-  gui_alert "自动上锁已设为：$pick"
+  if [ "$AUTOLOCK_PENDING" -eq 1 ]; then
+    gui_alert "自动上锁已设为：$pick${NL}${NL}不过定时任务这次没启动成功，重新登录一次系统后才会生效。" caution
+  else
+    gui_alert "自动上锁已设为：$pick"
+  fi
 }
 
 gui_passwd() {
@@ -1304,19 +1441,26 @@ gui_passwd() {
     gui_buttons "改密码前需要先上锁。" "取消|上锁并继续" "上锁并继续" >/dev/null || return 0
     do_close 0 || die "还有程序在用保险箱里的文件，没能上锁。请关掉它们再试。"
   fi
-  local old new
+  local old new err errf="${TMPDIR:-/tmp}/cage-chpass-err.$$"
   old=$(gui_password "输入现在的密码：") || return 0
   new=$(gui_new_password "设置新密码") || return 0
-  if printf '%s\0%s\0' "$old" "$new" | hdiutil chpass -oldstdinpass -newstdinpass "$CAGE_IMAGE" >/dev/null 2>&1; then
+  if printf '%s\0%s\0' "$old" "$new" | hdiutil chpass -oldstdinpass -newstdinpass "$CAGE_IMAGE" >/dev/null 2>"$errf"; then
+    rm -f "$errf"
     gui_alert "密码已修改。保险箱现在是锁着的，下次用新密码打开。"
   else
-    gui_alert "没有改成：现在的密码输错了。保险箱现在是锁着的，密码没有变。"
+    err=$(last_line "$errf")
+    gui_alert "没有改成，多半是现在的密码输错了。保险箱现在是锁着的，密码没有变。${err:+${NL}${NL}系统的说法：$err}" caution
   fi
 }
 
+# 体检报告写在保险箱里（不留在外面），用文本编辑打开。开头的三个字节是 UTF-8 标记，防止中文显示成乱码。
 gui_audit() {
-  local report="${TMPDIR:-/tmp}/cage-体检结果.txt"
-  CAGE_GUI=0 cmd_audit > "$report" 2>&1
+  local report="$CAGE_MOUNT/Documents/体检结果.txt"
+  mkdir -p "$CAGE_MOUNT/Documents" || return 0
+  {
+    printf '\357\273\277'
+    CAGE_GUI=0 cmd_audit 2>&1
+  } > "$report"
   open -e "$report"
 }
 
@@ -1331,12 +1475,12 @@ gui_run() {
     names="$names${names:+|}$name"
   done
   if [ -z "$names" ]; then
-    gui_alert "保险箱里还没有应用。${NL}${NL}先把应用拖到 Cage 图标上搬进来，再回到这里打开。"
+    gui_alert "保险箱里还没有应用。${NL}${NL}先把应用拖到桌面上的保险箱图标上搬进来，再回到这里打开。"
     return 0
   fi
 
   local pick id rc
-  pick=$(gui_list "打开哪个应用？${NL}Cage 会试着让它把数据存进保险箱，然后告诉你成没成功。" "$names") || return 0
+  pick=$(gui_list "打开哪个应用？${NL}会试着让它把数据存进保险箱，大约 10 秒后告诉你成没成功。" "$names" "打开") || return 0
   app="$CAGE_MOUNT/Applications/$pick.app"
   [ -d "$app" ] || return 0
   id=$(defaults read "$app/Contents/Info" CFBundleIdentifier 2>/dev/null)
@@ -1347,7 +1491,45 @@ gui_run() {
   esac
   run_app_caged "$app"
   rc=$?
-  gui_alert "$(run_report "$rc")"
+  case "$rc" in
+    0) gui_alert "$(run_report "$rc")" ;;
+    *) gui_alert "$(run_report "$rc")" caution ;;
+  esac
+  return 0
+}
+
+# 保险箱外面留着旧数据时，问要不要封存。
+# $1 名称，$2 外面的路径清单（每行一个），$3 补充说明，$4 现在不能封存的原因（空 = 可以），$5 封存后的提醒
+# 返回：0 继续打开，1 用户取消或没法继续
+gui_offer_seal() {
+  local label="$1" items="$2" pick dest
+  [ -n "$items" ] || return 0
+  pick=$(gui_buttons "保险箱外面留着 $label 的登录信息或记录，是以前用普通方式打开时留下的，机主能看到。${3:-}${NL}${NL}“封存后打开”：把它们搬进保险箱的 Documents 留档，并从外面删掉。之后用普通方式打开的 $label 会变成未登录。" "取消|不封存，直接打开|封存后打开" "不封存，直接打开" caution) || return 1
+  [ "$pick" = "封存后打开" ] || return 0
+  if [ -n "${4:-}" ]; then
+    gui_alert "$4" caution
+    return 1
+  fi
+  if dest=$(seal_items "$label" "$items"); then
+    gui_alert "已封存，外面的那份已删除。${NL}${NL}存放位置：$dest${5:+${NL}${NL}$5}"
+  else
+    gui_alert "有些内容没能搬进保险箱，仍留在外面。请用菜单里的“$M_AUDIT”查看还剩什么。" caution
+  fi
+  return 0
+}
+
+# 第一次打开前的说明。$1 名称，$2 服务器是谁的，$3 额外的一条。点取消返回非 0
+gui_first_intro() {
+  gui_buttons "接下来打开保险箱版的 $1。大约 10 秒后会检查它有没有把数据写进保险箱，有问题会弹窗提醒。${NL}${NL}· 第一次要重新登录。${NL}· 以后都从这里打开。用访达或程序坞直接打开的 $1 不在保险箱里。${3:-}${NL}· 聊天记录存在 $2 的服务器上，能登录这个账号的人都看得到，保险箱管不了。" "取消|打开" "打开" >/dev/null
+}
+
+# 报告启动核对的结果。$1 verify_redirect 的返回值，$2 名称，$3 失败时的话
+gui_launch_result() {
+  case "$1" in
+    0) gui_notify "$2 已打开，数据存在保险箱里。" ;;
+    4) gui_alert "$3${NL}${NL}它写到了：${NL}$VERIFY_OUTSIDE" stop ;;
+    *) gui_alert "$3" stop ;;
+  esac
   return 0
 }
 
@@ -1358,36 +1540,23 @@ gui_claude() {
     gui_alert "保险箱版的 Claude 已经开着了。"
     return 0
   fi
-
-  local pick dest
-  if [ -n "$(outside_claude_items)" ]; then
-    pick=$(gui_buttons "保险箱外面留着 Claude 的登录信息或记录，是以前用普通方式打开时留下的，机主能看到。${NL}${NL}“封存进保险箱”：把它们搬进保险箱的 Documents 留档，并从外面删掉。之后普通方式打开的 Claude 会变成未登录。设置、插件和技能不会动。" "取消|先不管|封存进保险箱" "封存进保险箱") || return 0
-    if [ "$pick" = "封存进保险箱" ]; then
-      if claude_running; then
-        gui_alert "请先完全退出 Claude（按 Command+Q），再来一次。"
-        return 0
-      fi
-      if dest=$(seal_items "Claude" "$(outside_claude_items)"); then
-        gui_alert "已封存，外面的那份已删除。${NL}${NL}存放位置：$dest${NL}${NL}$CL_LOGOUT_HINT"
-      else
-        gui_alert "有些内容没能搬进保险箱，仍留在外面。请运行体检查看还剩什么。"
-      fi
-    fi
+  if claude_app_running; then
+    gui_alert "$(still_open_msg Claude)"
+    return 0
   fi
 
-  local first=0
-  [ -n "$(ls -A "$CL_DATA" 2>/dev/null)" ] || first=1
+  local block=""
+  claude_cli_running && block="Claude Code 还在终端里运行。请先退出它，再来封存。"
+  gui_offer_seal "Claude" "$(outside_claude_items)" \
+    "${NL}${NL}会一起搬走的还有：Claude 桌面应用原来的设置和扩展、“Claude”文件夹里它生成的文件。Claude Code 的设置、插件和技能不动。" \
+    "$block" "$CL_LOGOUT_HINT" || return 0
+
+  if [ -z "$(ls -A "$CL_DATA" 2>/dev/null)" ]; then
+    gui_first_intro "Claude" "Anthropic" \
+      "${NL}· 登录前先退出其他 Claude 窗口。Claude 更新后会自己重开一次，那一次不在保险箱里，退出后再从这里打开。" || return 0
+  fi
   launch_claude
-  case $? in
-    0)
-      if [ "$first" -eq 1 ]; then
-        gui_alert "Claude 已打开，这个窗口的登录信息和本地会话记录都存在保险箱里。${NL}${NL}· 第一次需要重新登录。登录前请先退出其他 Claude 窗口，否则登录可能跳到别的窗口去。${NL}· 以后都从 Cage 的“更多…”里打开。用访达或程序坞直接打开的 Claude 不在保险箱里；Claude 自动更新后重开的那一次也不在，请退出后再从 Cage 打开。${NL}· 请在 Claude 的 设置 → 桌面应用 → 存储文件夹 里，把位置改到保险箱里。${NL}· 聊天记录存在 Anthropic 的服务器上，能登录这个账号的人都看得到，保险箱管不了。${NL}· 让 Claude 处理的项目文件夹也要建在保险箱里。"
-      fi
-      ;;
-    4) gui_alert "$CL_FAIL_MSG${NL}${NL}它写到了：${NL}$CL_OUTSIDE" ;;
-    *) gui_alert "$CL_FAIL_MSG" ;;
-  esac
-  return 0
+  gui_launch_result "$?" "Claude" "$CL_FAIL_MSG"
 }
 
 gui_chatgpt() {
@@ -1397,53 +1566,35 @@ gui_chatgpt() {
     gui_alert "保险箱版的 ChatGPT 已经开着了。"
     return 0
   fi
-
-  local pick dest
-  if [ -n "$(outside_chatgpt_items)" ]; then
-    pick=$(gui_buttons "保险箱外面留着 ChatGPT / Codex 的登录信息或记录，是以前用普通方式打开时留下的。机主能看到它们，还能拿去在别的电脑上登录你的账号。${NL}${NL}“封存进保险箱”：把它们搬进保险箱的 Documents 留档，并从外面删掉。之后普通方式打开的 ChatGPT 会变成未登录。" "取消|先不管|封存进保险箱" "封存进保险箱") || return 0
-    if [ "$pick" = "封存进保险箱" ]; then
-      if chatgpt_running; then
-        gui_alert "请先完全退出 ChatGPT（按 Command+Q），再来一次。"
-        return 0
-      fi
-      if dest=$(seal_outside_chatgpt); then
-        gui_alert "已封存，外面的那份已删除。${NL}${NL}存放位置：$dest"
-      else
-        gui_alert "有些内容没能搬进保险箱，仍留在外面。请运行体检查看还剩什么。"
-      fi
-    fi
+  if chatgpt_running; then
+    gui_alert "$(still_open_msg ChatGPT)"
+    return 0
   fi
 
-  local first=0
-  [ -e "$CG_HOME/auth.json" ] || first=1
-  if launch_chatgpt; then
-    if [ "$first" -eq 1 ]; then
-      gui_alert "ChatGPT 已打开，这个窗口的登录信息和 Codex 记录都存在保险箱里。${NL}${NL}· 第一次需要重新登录。${NL}· 以后都从 Cage 的“更多…”里打开。用访达或程序坞直接打开的 ChatGPT 不在保险箱里。${NL}· 普通聊天记录存在 OpenAI 的服务器上，能登录这个账号的人都看得到，保险箱管不了。"
-    fi
-  else
-    gui_alert "$REDIRECT_FAIL_MSG"
+  gui_offer_seal "ChatGPT" "$(outside_chatgpt_items)" \
+    "拿到这些登录信息的人，不需要密码就能在别的电脑上登录你的账号。" "" "" || return 0
+
+  if [ ! -e "$CG_HOME/auth.json" ]; then
+    gui_first_intro "ChatGPT" "OpenAI" "" || return 0
   fi
-  return 0
+  launch_chatgpt
+  gui_launch_result "$?" "ChatGPT" "$REDIRECT_FAIL_MSG"
 }
 
 gui_menu() {
   local pick
-  pick=$(gui_choice "保险箱现在是打开的。${NL}位置：$CAGE_MOUNT${NL}${NL}把文件或应用拖到 Cage 图标上，就会搬进保险箱。" "更多…|打开文件夹|上锁" "上锁") || return 0
+  pick=$(gui_list "保险箱现在是打开的。要做什么？${NL}（把文件或应用拖到桌面上的保险箱图标上，就会搬进来）" \
+    "$M_LOCK|$M_FOLDER|$M_CHATGPT|$M_CLAUDE|$M_APPS|$M_BROWSER|$M_AUTOLOCK|$M_PASSWD|$M_AUDIT" "确定" "关闭") || return 0
   case "$pick" in
-    上锁)       gui_lock ;;
-    打开文件夹) open "$CAGE_MOUNT" ;;
-    *)
-      pick=$(gui_list "还要做什么？" "打开 ChatGPT 桌面应用（含 Codex）|打开 Claude 桌面应用|打开保险箱里的其他应用|用保险箱浏览器打开 ChatGPT|自动上锁设置|修改密码|给这台电脑体检") || return 0
-      case "$pick" in
-        打开保险箱里的其他应用) gui_run ;;
-        打开\ Claude\ 桌面应用) gui_claude ;;
-        打开\ ChatGPT\ 桌面应用*) gui_chatgpt ;;
-        用保险箱浏览器*) cmd_browser >/dev/null ;;
-        自动上锁设置)    gui_autolock ;;
-        修改密码)        gui_passwd ;;
-        给这台电脑体检)  gui_audit ;;
-      esac
-      ;;
+    "$M_LOCK")     gui_lock ;;
+    "$M_FOLDER")   open "$CAGE_MOUNT" ;;
+    "$M_CHATGPT")  gui_chatgpt ;;
+    "$M_CLAUDE")   gui_claude ;;
+    "$M_APPS")     gui_run ;;
+    "$M_BROWSER")  cmd_browser >/dev/null ;;
+    "$M_AUTOLOCK") gui_autolock ;;
+    "$M_PASSWD")   gui_passwd ;;
+    "$M_AUDIT")    gui_audit ;;
   esac
 }
 
@@ -1458,7 +1609,6 @@ cmd_gui() {
   if ! is_mounted; then
     gui_unlock || return 0
     open "$CAGE_MOUNT"
-    return 0
   fi
   gui_menu
 }
@@ -1495,6 +1645,8 @@ put_in_cage() {
   case "$name" in
     *.app) folder="Applications" ;;
   esac
+  # 保险箱必须真的挂着：否则这里只是一个没加密的普通文件夹
+  is_mounted || return 1
   mkdir -p "$CAGE_MOUNT/$folder" || return 1
 
   # 重名时在名字后面加编号
@@ -1513,6 +1665,9 @@ put_in_cage() {
     return 1
   fi
   if [ "$move" -eq 1 ]; then
+    # 删原件之前再确认一次：复制的那份确实在加密的保险箱里
+    is_mounted || return 1
+    [ -e "$dest" ] || return 1
     rm -rf "$abs" || return 1
   fi
   return 0
@@ -1522,16 +1677,24 @@ cmd_gui_drop() {
   CAGE_GUI=1
   need_macos
   [ "$#" -gt 0 ] || return 0
-  [ -e "$CAGE_IMAGE" ] || die "还没有保险箱。请先双击打开 Cage，完成设置。"
+  [ -e "$CAGE_IMAGE" ] || die "还没有保险箱。请先双击桌面上的保险箱图标，完成设置。"
   if ! is_mounted; then
     gui_unlock || return 0
   fi
 
+  # 确认前把要放进去的东西列出来（最多 5 个）
+  local src listing="" shown=0
+  for src in "$@"; do
+    shown=$((shown + 1))
+    [ "$shown" -le 5 ] && listing="$listing${NL}· $(basename "$src")"
+  done
+  [ "$#" -gt 5 ] && listing="$listing${NL}· ……"
+
   local pick move=0
-  pick=$(gui_buttons "把 $# 个项目放进保险箱？${NL}${NL}“搬进去”：放好后删除原处的那一份，只在保险箱里留一份。${NL}“只复制”：原处的那一份保留，别人仍然看得到。" "取消|只复制|搬进去" "搬进去") || return 0
+  pick=$(gui_buttons "要放进保险箱的 $# 项：$listing${NL}${NL}“搬进去”：放好后删除原处的那一份，只在保险箱里留一份。${NL}“只复制”：原处的那一份保留，别人仍然看得到。" "取消|只复制|搬进去" "搬进去") || return 0
   [ "$pick" = "搬进去" ] && move=1
 
-  local src good=0 bad="" apps=0
+  local good=0 bad="" apps=0
   for src in "$@"; do
     if put_in_cage "$src" "$move"; then
       good=$((good + 1))
@@ -1544,14 +1707,17 @@ cmd_gui_drop() {
   done
 
   open "$CAGE_MOUNT"
-  local msg="已放进保险箱：$good 个。"
-  [ "$move" -eq 1 ] && msg="$msg原处的已删除。"
-  [ -n "$bad" ] && msg="$msg${NL}${NL}下面这些没有处理成功，原处的文件没有动或没删掉，请检查：$bad"
+  local msg="已放进保险箱：$good 个。" icon=""
+  [ "$move" -eq 1 ] && [ "$good" -gt 0 ] && msg="$msg原处的已删除。"
+  if [ -n "$bad" ]; then
+    msg="$msg${NL}${NL}下面这些没有处理成功，原处的文件没有动或没删掉，请检查：$bad"
+    icon="caution"
+  fi
   msg="$msg${NL}${NL}文件在保险箱的 Documents 里，应用在 Applications 里。"
   if [ "$apps" -gt 0 ]; then
-    msg="$msg${NL}${NL}注意：搬进来的只是应用本身。应用的登录状态和使用记录不存在应用里面，仍然留在保险箱外面，机主看得到。${NL}${NL}请从“更多…”里打开它们：ChatGPT 和 Claude 各有专门的一项，其他用“打开保险箱里的其他应用”。Cage 会试着让应用把数据存进保险箱，并告诉你成没成功。"
+    msg="$msg${NL}${NL}注意：搬进来的只是应用本身。应用的登录状态和使用记录不存在应用里面，仍然留在保险箱外面，机主看得到。${NL}${NL}请双击保险箱图标，从菜单里打开它们：ChatGPT 和 Claude 各有专门的一项，其他用“$M_APPS”。这样会试着让应用把数据存进保险箱，并告诉你成没成功。"
   fi
-  gui_alert "$msg"
+  gui_alert "$msg" "$icon"
 }
 
 # ---------------------------------------------------------------- help
@@ -1561,12 +1727,16 @@ cmd_help() {
 Mac Mini Client Cage $VERSION — 只有你自己知道密码的加密保险箱
 
 图形界面
-  cage gui                弹出对话框：没建就引导创建，锁着就问密码，开着就给菜单
+  cage gui                弹出对话框：没建就引导创建，锁着就问密码，然后给菜单
   cage gui-drop <路径…>   把文件、文件夹或应用搬进保险箱（桌面应用拖放时调用）
+
+第一次使用
+  cage init [容量]        创建保险箱，默认最大 50g，例如 cage init 100g
+  cage audit              体检：检查这台电脑上可能看到你数据的途径
 
 日常使用
   cage open               打开保险箱（输入密码）
-  cage close              上锁（加 --force 强制关闭占用的程序）
+  cage close              上锁（有程序占用时不动它们；加 --force 会直接关掉它们）
   cage browser [网址]     用保险箱里的资料启动 Chrome，默认打开 ChatGPT
   cage run <应用>         打开任意应用，尝试让它把数据存进保险箱，并报告成没成功
   cage chatgpt            打开 ChatGPT 桌面应用（含 Codex），登录和记录存进保险箱
@@ -1577,10 +1747,6 @@ Mac Mini Client Cage $VERSION — 只有你自己知道密码的加密保险箱
   cage claude-token       把 claude setup-token 的令牌存进保险箱（--remove 删除）
   cage claude-seal        把保险箱外面残留的 Claude 登录和记录封存进保险箱
   cage status             查看当前状态
-
-第一次使用
-  cage init [容量]        创建保险箱，默认最大 50g，例如 cage init 100g
-  cage audit              体检：检查这台电脑上可能看到你数据的途径
 
 其他
   cage adopt <文件夹>     把主目录下的一个文件夹搬进保险箱，原位置留链接

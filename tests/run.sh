@@ -32,10 +32,13 @@ case "\$1" in
     mkdir -p "\$last"
     ;;
   attach)
-    [ -f "\$STATE/wrong-password" ] && exit 1
+    if [ -f "\$STATE/attach-broken" ]; then echo "hdiutil: attach failed - image not recognized" >&2; exit 1; fi
+    if [ -f "\$STATE/wrong-password" ]; then echo "hdiutil: attach failed - Authentication error" >&2; exit 1; fi
     if has -stdinpass; then
-      [ "\$(cat)" = "\$(cat "\$STATE/password")" ] || exit 1
+      if [ "\$(cat)" != "\$(cat "\$STATE/password")" ]; then echo "hdiutil: attach failed - Authentication error" >&2; exit 1; fi
     fi
+    # 映像已经在别处打开：真的 hdiutil 可能什么都不做也返回成功
+    [ -f "\$STATE/attach-elsewhere" ] && exit 0
     mp=""
     while [ "\$#" -gt 0 ]; do
       [ "\$1" = "-mountpoint" ] && mp="\$2"
@@ -78,8 +81,11 @@ stub ioreg <<EOF
 echo '    | |   "HIDIdleTime" = '\$(cat "$STATE/idle-ns" 2>/dev/null || echo 0)
 EOF
 
-stub ditto <<'EOF'
+stub ditto <<EOF
 #!/bin/bash
+[ -f "$STATE/ditto-fail" ] && exit 1
+EOF
+cat >> "$STUB/ditto" <<'EOF'
 if [ -d "$1" ]; then
   mkdir -p "$2" && cp -R "$1/." "$2/"
 else
@@ -89,16 +95,41 @@ EOF
 
 # 假的对话框：每调用一次，从 answers 里取走一行当作用户的回答。
 # 一行 CANCEL 表示用户点了取消；没有回答可取时也当作取消，避免死循环。
+# 回答必须是对话框给出的按钮或选项之一，否则记进 stub-errors：说明测试和界面对不上。
 stub osascript <<EOF
 #!/bin/bash
 STATE="$STATE"
-n=0
-for a; do n=\$((n + 1)); done
-echo "dialog \$*" | tr '\n' ' ' >> "\$STATE/dialogs"; echo >> "\$STATE/dialogs"
+all="\$*"
+echo "dialog \$all" | tr '\n' ' ' >> "\$STATE/dialogs"; echo >> "\$STATE/dialogs"
+case "\$all" in
+  *"display notification"*) exit 0 ;;
+esac
+pos=()
+while [ "\$#" -gt 0 ]; do
+  if [ "\$1" = "-e" ]; then shift 2; else pos+=("\$1"); shift; fi
+done
+case "\$all" in
+  *"display dialog"*"text items of"*|*"text items of"*"display dialog"*)
+    case "|\${pos[1]}|" in
+      *"|\${pos[2]}|"*) : ;;
+      *) echo "默认按钮“\${pos[2]}”不在按钮里：\${pos[1]}" >> "\$STATE/stub-errors" ;;
+    esac
+    n=\$(printf '%s' "\${pos[1]}" | tr -cd '|' | wc -c)
+    [ "\$n" -le 2 ] || echo "按钮超过 3 个：\${pos[1]}" >> "\$STATE/stub-errors"
+    ;;
+esac
 [ -s "\$STATE/answers" ] || exit 1
 line=\$(head -n 1 "\$STATE/answers")
 tail -n +2 "\$STATE/answers" > "\$STATE/answers.tmp"; mv "\$STATE/answers.tmp" "\$STATE/answers"
 [ "\$line" = "CANCEL" ] && exit 1
+case "\$all" in
+  *"text items of"*)
+    case "|\${pos[1]}|" in
+      *"|\$line|"*) : ;;
+      *) echo "回答“\$line”不在选项里：\${pos[1]}" >> "\$STATE/stub-errors"; exit 1 ;;
+    esac
+    ;;
+esac
 printf '%s\n' "\$line"
 EOF
 
@@ -118,11 +149,32 @@ EOF
 stub pgrep <<EOF
 #!/bin/bash
 case "\$*" in
-  *ChatGPT.app*) [ -f "$STATE/chatgpt-running" ] && exit 0 ;;
-  *Claude.app*) [ -f "$STATE/claude-running" ] && exit 0 ;;
-  *Busy.app*) exit 0 ;;
+  "-x claude") [ -f "$STATE/claude-cli-running" ] && exit 0 ;;
 esac
 exit 1
+EOF
+
+# 假的进程表：每行“PID 命令行”，有哪些进程由状态文件决定。
+# ps-extra 里可以放真实的 PID，进程结束后自动从表里消失。
+stub ps <<EOF
+#!/bin/bash
+STATE="$STATE"
+lines=""
+add() { lines="\$lines\$1
+"; }
+[ -f "\$STATE/chatgpt-running" ] && add "4001 /Applications/ChatGPT.app/Contents/MacOS/ChatGPT"
+[ -f "\$STATE/claude-running" ] && add "4002 /Applications/Claude.app/Contents/MacOS/Claude"
+[ -f "\$STATE/busy-app" ] && add "4003 \$(cat "\$STATE/busy-app")"
+if [ -f "\$STATE/ps-extra" ]; then
+  while read -r pid rest; do
+    kill -0 "\$pid" 2>/dev/null && add "\$pid \$rest"
+  done < "\$STATE/ps-extra"
+fi
+case "\$*" in
+  *"pid=,command="*) printf '%s' "\$lines" ;;
+  *"command="*) printf '%s' "\$lines" | sed 's/^[0-9]* //' ;;
+esac
+exit 0
 EOF
 
 stub codesign <<EOF
@@ -142,6 +194,13 @@ echo "$name \$*" >> "$STATE/calls"
 exit 0
 EOF
 done
+
+stub launchctl <<EOF
+#!/bin/bash
+echo "launchctl \$*" >> "$STATE/calls"
+[ "\$1" = "bootstrap" ] && [ -f "$STATE/launchctl-fail" ] && exit 1
+exit 0
+EOF
 
 # 让脚本先找到假命令
 sed "s|^PATH=.*|PATH=\"$STUB:\$PATH\"|" "$ROOT/cage" > "$TMP/cage"
@@ -207,12 +266,32 @@ touch "$STATE/busy"
 refute "被占用时普通 close 失败" "$CAGE" close
 check  "仍然是打开状态" test -f "$STATE/mounted"
 check  "close --force 成功" "$CAGE" close --force
+"$CAGE" open >/dev/null
+sleep 300 &
+SP=$!
+echo "$SP $HOME/Cage/Applications/Editor.app/Contents/MacOS/Editor --flag" > "$STATE/ps-extra"
+out=$("$CAGE" close 2>&1)
+check  "普通上锁不关别人的程序" kill -0 "$SP"
+check  "报出是哪个程序在占用" out_has "$out" "Editor"
+check  "没锁成，仍然是打开状态" test -f "$STATE/mounted"
+check  "close --force 成功" "$CAGE" close --force
+refute "强制上锁关掉了占用的程序" kill -0 "$SP"
+wait "$SP" 2>/dev/null
+rm -f "$STATE/ps-extra"
 rm "$STATE/busy"
 
 echo "== 挂载点被占用 =="
 mkdir -p "$HOME/Cage"; echo x > "$HOME/Cage/stray"
 refute "挂载点非空时 open 拒绝" "$CAGE" open
 rm -rf "$HOME/Cage"
+
+echo "== 映像已经在别处打开 =="
+touch "$STATE/attach-elsewhere"
+out=$("$CAGE" open 2>&1); rc=$?
+check  "open 报失败" test "$rc" -ne 0
+check  "说明了原因" out_has "$out" "别处打开"
+refute "不留下没加密的空文件夹" test -d "$HOME/Cage"
+rm "$STATE/attach-elsewhere"
 
 echo "== 锁着时的保护 =="
 refute "锁着时 browser 拒绝" "$CAGE" browser
@@ -225,6 +304,8 @@ mkdir -p "$HOME/Stuff/sub"; echo data > "$HOME/Stuff/sub/a.txt"
 refute "adopt 不存在的路径被拒绝" "$CAGE" adopt "$HOME/nope"
 refute "adopt 主目录以外被拒绝" "$CAGE" adopt "$TMP/stub"
 refute "adopt 保险箱自己被拒绝" "$CAGE" adopt "$HOME/Cage/Documents"
+refute "adopt 保险箱文件本身被拒绝" "$CAGE" adopt "$HOME/Cage.sparsebundle"
+check  "保险箱文件还在" test -d "$HOME/Cage.sparsebundle"
 check  "adopt 成功" "$CAGE" adopt "$HOME/Stuff"
 check  "数据进了保险箱" test -f "$HOME/Cage/Adopted/Stuff/sub/a.txt"
 if [ -L "$HOME/Stuff" ]; then
@@ -291,12 +372,16 @@ check  "设置完是打开状态" test -f "$STATE/mounted"
 check  "建好了 Documents" test -d "$HOME/Cage/Documents"
 
 echo "== 图形界面：上锁和解锁 =="
-answers "上锁" "好"
-check  "菜单里点上锁" "$CAGE" gui
+answers "CANCEL"
+check  "菜单里点关闭" "$CAGE" gui
+check  "关闭菜单不会上锁" test -f "$STATE/mounted"
+answers "上锁保险箱" "好"
+check  "菜单里选上锁" "$CAGE" gui
 refute "已上锁" test -f "$STATE/mounted"
-answers "wrong password" "再试一次" "correct horse"
+answers "wrong password" "correct horse" "打开保险箱文件夹"
 check  "输错一次再输对" "$CAGE" gui
-check  "提示了密码不对" dialog_has "密码不对"
+check  "提示了密码不对" dialog_has "密码不对，请再输一次"
+check  "解锁后直接给菜单" left
 check  "已打开" test -f "$STATE/mounted"
 "$CAGE" close >/dev/null
 answers "wrong password" "CANCEL"
@@ -305,15 +390,23 @@ refute "输错后取消，保持上锁" test -f "$STATE/mounted"
 answers "CANCEL"
 "$CAGE" gui
 refute "密码框点取消，保持上锁" test -f "$STATE/mounted"
+touch "$STATE/attach-broken"
+answers "correct horse" "CANCEL"
+"$CAGE" gui
+check  "不是密码问题时显示系统的说法" dialog_has "image not recognized"
+rm "$STATE/attach-broken"
 
 echo "== 图形界面：占用时上锁 =="
 answers "correct horse"; "$CAGE" gui
 touch "$STATE/busy"
-answers "上锁" "CANCEL"
+echo "$HOME/Cage/Applications/Editor.app/Contents/MacOS/Editor" > "$STATE/busy-app"
+answers "上锁保险箱" "CANCEL"
 "$CAGE" gui
-check  "被占用时取消强制，仍然打开" test -f "$STATE/mounted"
-answers "上锁" "强制上锁" "好"
-check  "选择强制上锁" "$CAGE" gui
+check  "被占用时取消，仍然打开" test -f "$STATE/mounted"
+check  "说出是哪个程序在占用" dialog_has "还有程序在用保险箱里的文件：Editor"
+rm "$STATE/busy-app"
+answers "上锁保险箱" "关掉并上锁" "好"
+check  "选择关掉并上锁" "$CAGE" gui
 refute "强制后已上锁" test -f "$STATE/mounted"
 rm "$STATE/busy"
 
@@ -322,6 +415,13 @@ mkdir -p "$HOME/Desktop/项目 A/sub" "$HOME/Desktop/Tool.app/Contents"
 echo one > "$HOME/Desktop/项目 A/sub/1.txt"
 echo two > "$HOME/Desktop/报告.txt"
 echo three > "$HOME/Desktop/keep.txt"
+touch "$STATE/attach-elsewhere"
+answers "correct horse" "好"
+"$CAGE" gui-drop "$HOME/Desktop/keep.txt"
+check  "映像在别处打开时不搬" test -f "$HOME/Desktop/keep.txt"
+refute "也不往没加密的文件夹里放" test -e "$HOME/Cage/Documents/keep.txt"
+check  "说明了原因" dialog_has "别处打开"
+rm "$STATE/attach-elsewhere"
 answers "correct horse" "搬进去" "好"
 check  "锁着时拖放：先问密码再搬" "$CAGE" gui-drop "$HOME/Desktop/项目 A" "$HOME/Desktop/报告.txt" "$HOME/Desktop/Tool.app"
 check  "文件夹进了 Documents" test -f "$HOME/Cage/Documents/项目 A/sub/1.txt"
@@ -330,6 +430,15 @@ check  "应用进了 Applications" test -d "$HOME/Cage/Applications/Tool.app/Con
 refute "原处的文件夹已删除" test -e "$HOME/Desktop/项目 A"
 refute "原处的文件已删除" test -e "$HOME/Desktop/报告.txt"
 check  "提示了 3 个" dialog_has "已放进保险箱：3 个"
+check  "确认前列出了要放进去的东西" dialog_has "· 报告.txt"
+echo five > "$HOME/Desktop/fail.txt"
+touch "$STATE/ditto-fail"
+answers "搬进去" "好"
+"$CAGE" gui-drop "$HOME/Desktop/fail.txt"
+check  "复制失败时原件不动" test -f "$HOME/Desktop/fail.txt"
+check  "复制失败时如实报告" dialog_has "已放进保险箱：0 个"
+refute "复制失败时不说原处已删除" dialog_has "原处的已删除"
+rm "$STATE/ditto-fail"
 answers "只复制" "好"
 check  "只复制" "$CAGE" gui-drop "$HOME/Desktop/keep.txt"
 check  "复制进去了" test -f "$HOME/Cage/Documents/keep.txt"
@@ -351,21 +460,26 @@ check  "拒绝搬保险箱文件本身" test -d "$HOME/Cage.sparsebundle"
 check  "如实报告 0 个成功" dialog_has "已放进保险箱：0 个"
 check  "列出没处理成功的" dialog_has "没有处理成功"
 
-echo "== 图形界面：更多 =="
-answers "更多…" "自动上锁设置" "30 分钟" "好"
+echo "== 图形界面：设置和体检 =="
+answers "设置：自动上锁" "30 分钟" "好"
 check  "设置自动上锁 30 分钟" "$CAGE" gui
 check  "配置已保存" grep -q "CAGE_IDLE_MIN=30" "$HOME/.config/cage/config"
-answers "更多…" "自动上锁设置" "关闭" "好"
+touch "$STATE/launchctl-fail"
+answers "设置：自动上锁" "15 分钟" "好"
+"$CAGE" gui
+check  "定时任务没启动时如实说明" dialog_has "重新登录一次系统后才会生效"
+rm "$STATE/launchctl-fail"
+answers "设置：自动上锁" "关闭" "好"
 "$CAGE" gui
 refute "关闭后定时任务已删除" test -f "$HOME/Library/LaunchAgents/com.cage.autolock.plist"
-answers "更多…" "修改密码" "上锁并继续" "not the password" "brand new pass" "brand new pass" "好"
+answers "设置：修改密码" "上锁并继续" "not the password" "brand new pass" "brand new pass" "好"
 "$CAGE" gui
 check  "旧密码输错时提示没改成" dialog_has "没有改成"
 answers "brand new pass" "CANCEL"
 "$CAGE" gui
 refute "旧密码输错后新密码不生效" test -f "$STATE/mounted"
-answers "correct horse" "更多…" "修改密码" "上锁并继续" "correct horse" "brand new pass" "brand new pass" "好"
-"$CAGE" gui; "$CAGE" gui
+answers "correct horse" "设置：修改密码" "上锁并继续" "correct horse" "brand new pass" "brand new pass" "好"
+"$CAGE" gui
 check  "改密码成功" dialog_has "密码已修改"
 answers "correct horse" "CANCEL"
 "$CAGE" gui
@@ -374,10 +488,11 @@ answers "brand new pass"
 "$CAGE" gui
 check  "新密码能打开" test -f "$STATE/mounted"
 check  "新旧密码都没出现在命令行参数里" sh -c "! grep -qE 'correct horse|brand new pass' '$STATE/calls'"
-answers "更多…" "给这台电脑体检"
+answers "给这台电脑体检"
 check  "体检能跑完" "$CAGE" gui
-answers "更多…" "CANCEL"
-check  "更多里点取消" "$CAGE" gui
+check  "体检报告写在保险箱里" grep -q "体检完毕" "$HOME/Cage/Documents/体检结果.txt"
+answers "CANCEL"
+check  "菜单里点关闭" "$CAGE" gui
 check  "之后仍是打开状态" test -f "$STATE/mounted"
 "$CAGE" close >/dev/null
 
@@ -389,8 +504,14 @@ cat > "$FAKE/Contents/MacOS/ChatGPT" <<EOF
 #!/bin/bash
 echo "chatgpt-launch home=\$CODEX_HOME data=\$CODEX_ELECTRON_USER_DATA_PATH args=\$*" >> "$STATE/calls"
 [ -f "$STATE/no-redirect" ] && exit 0
-echo x > "\$CODEX_ELECTRON_USER_DATA_PATH/Local State"
 echo token > "\$CODEX_HOME/auth.json"
+if [ -f "$STATE/half-redirect" ]; then
+  # 只认官方的 CODEX_HOME，网页登录数据仍写在外面的默认位置
+  mkdir -p "$HOME/Library/Application Support/Codex"; echo c > "$HOME/Library/Application Support/Codex/Cookies"
+  exit 0
+fi
+[ -f "$STATE/home-only" ] && exit 0
+echo x > "\$CODEX_ELECTRON_USER_DATA_PATH/Local State"
 EOF
 chmod +x "$FAKE/Contents/MacOS/ChatGPT"
 CGDIR="$HOME/Cage/Profiles/ChatGPT"
@@ -412,6 +533,21 @@ touch "$STATE/no-redirect"
 out=$("$CAGE" chatgpt 2>&1)
 check  "数据没写进保险箱时报警" out_has "$out" "没有检测到它把数据写进保险箱"
 rm "$STATE/no-redirect"
+touch "$STATE/home-only"
+refute "只写了 CODEX_HOME、没写网页数据目录时不算成功" "$CAGE" chatgpt
+rm "$STATE/home-only"
+touch "$STATE/half-redirect"
+out=$("$CAGE" chatgpt 2>&1); rc=$?
+check  "网页登录数据仍写在外面时报失败" test "$rc" -ne 0
+check  "并列出它写到了哪" out_has "$out" "它写到了：$HOME/Library/Application Support/Codex"
+rm "$STATE/half-redirect"
+rm -rf "$HOME/Library/Application Support/Codex"
+touch "$STATE/chatgpt-running"
+: > "$STATE/calls"
+out=$("$CAGE" chatgpt 2>&1)
+check  "普通 ChatGPT 开着时要求先退出" out_has "$out" "还开着"
+refute "这时没有启动应用" grep -q chatgpt-launch "$STATE/calls"
+rm "$STATE/chatgpt-running"
 
 echo com.openai.chat > "$STATE/bundle-id"
 out=$("$CAGE" chatgpt 2>&1)
@@ -459,34 +595,45 @@ out=$("$CAGE" audit 2>&1)
 check  "封存后体检不再报" out_has "$out" "没有发现 ChatGPT / Codex 的登录信息"
 
 echo "== ChatGPT 桌面应用：图形界面 =="
-MENU="打开 ChatGPT 桌面应用（含 Codex）"
+MENU="打开 ChatGPT（含 Codex）"
 make_outside
-answers "更多…" "$MENU" "先不管"
-check  "选先不管也能打开" "$CAGE" gui
-check  "先不管时外面的原件保留" test -f "$HOME/.codex/auth.json"
-check  "提示了残留的风险" dialog_has "机主能看到它们"
+answers "$MENU" "不封存，直接打开"
+check  "选不封存也能打开" "$CAGE" gui
+check  "不封存时外面的原件保留" test -f "$HOME/.codex/auth.json"
+check  "提示了残留的风险" dialog_has "机主能看到"
+check  "对话框的回答都用完了" left
 touch "$STATE/chatgpt-running"
-answers "更多…" "$MENU" "封存进保险箱" "好"
-"$CAGE" gui
-check  "开着时要求先退出" dialog_has "请先完全退出 ChatGPT"
-check  "开着时原件不动" test -f "$HOME/.codex/auth.json"
-rm "$STATE/chatgpt-running"
 : > "$STATE/calls"
-answers "更多…" "$MENU" "封存进保险箱" "好"
+answers "$MENU" "好"
+"$CAGE" gui
+check  "普通 ChatGPT 开着时要求先退出" dialog_has "还开着"
+check  "开着时原件不动" test -f "$HOME/.codex/auth.json"
+refute "开着时没有启动应用" grep -q chatgpt-launch "$STATE/calls"
+rm "$STATE/chatgpt-running"
+answers "$MENU" "CANCEL"
+"$CAGE" gui
+refute "封存对话框点取消时不启动" grep -q chatgpt-launch "$STATE/calls"
+answers "$MENU" "封存后打开" "好"
 check  "界面里封存并打开" "$CAGE" gui
 refute "外面的登录文件已删除" test -e "$HOME/.codex/auth.json"
 check  "封存后启动了应用" grep -q chatgpt-launch "$STATE/calls"
+check  "成功后发了通知" dialog_has "ChatGPT 已打开，数据存在保险箱里"
 check  "对话框的回答都用完了" left
 rm -f "$CGDIR/codex-home/auth.json"
-answers "更多…" "$MENU" "好"
+: > "$STATE/calls"
+answers "$MENU" "CANCEL"
 "$CAGE" gui
-check  "第一次打开时说明要重新登录" dialog_has "第一次需要重新登录"
+check  "第一次打开前先说明" dialog_has "第一次要重新登录"
 check  "说明了聊天记录在服务器上" dialog_has "OpenAI 的服务器"
-answers "更多…" "$MENU"
+refute "说明页点取消就不启动" grep -q chatgpt-launch "$STATE/calls"
+answers "$MENU" "打开"
 "$CAGE" gui
-refute "已登录后不再重复说明" dialog_has "第一次需要重新登录"
+check  "说明页点打开后启动" grep -q chatgpt-launch "$STATE/calls"
+answers "$MENU"
+"$CAGE" gui
+refute "已登录后不再重复说明" dialog_has "第一次要重新登录"
 touch "$STATE/no-redirect"
-answers "更多…" "$MENU" "好"
+answers "$MENU" "好"
 "$CAGE" gui
 check  "界面里数据没写进保险箱时报警" dialog_has "请先不要登录"
 rm "$STATE/no-redirect"
@@ -576,27 +723,39 @@ check  "什么都不写的应用：报告没法确认" out_has "$out" "没法确
 out=$("$CAGE" run Boxed 2>&1)
 check  "沙盒应用：说明保护不了" out_has "$out" "沙盒应用"
 refute "沙盒应用：没有启动" test -e "$STATE/boxed-launched"
+echo "$APPS/Busy.app/Contents/MacOS/run" > "$STATE/busy-app"
 out=$("$CAGE" run Busy 2>&1)
 check  "已在运行的应用：要求先退出" out_has "$out" "已经在运行"
 refute "已在运行的应用：没有再启动" test -e "$STATE/busy-launched"
+rm "$STATE/busy-app"
+mkdir -p "$APPS/Odd (Beta).app/Contents/MacOS"
+echo com.test.odd > "$APPS/Odd (Beta).app/Contents/id"; echo run > "$APPS/Odd (Beta).app/Contents/exe"
+printf '#!/bin/bash\necho launched > "%s/odd-launched"\n' "$STATE" > "$APPS/Odd (Beta).app/Contents/MacOS/run"
+chmod +x "$APPS/Odd (Beta).app/Contents/MacOS/run"
+echo "$APPS/Odd (Beta).app/Contents/MacOS/run" > "$STATE/busy-app"
+out=$("$CAGE" run "Odd (Beta)" 2>&1)
+check  "名字里有括号的应用也能认出已在运行" out_has "$out" "已经在运行"
+rm "$STATE/busy-app"
+rm -r "$APPS/Odd (Beta).app"
 refute "找不到的应用报错" "$CAGE" run Nope
 check  "可以用完整路径指定" "$CAGE" run "$APPS/Good.app"
 : > "$STATE/calls"
 "$CAGE" run "$FAKE" >/dev/null 2>&1
 check  "ChatGPT 自动走专门的流程" grep -q "chatgpt-launch home=$CGDIR/codex-home" "$STATE/calls"
 
-answers "更多…" "打开保险箱里的其他应用" "Good" "好"
+OTHER="打开其他应用…"
+answers "$OTHER" "Good" "好"
 check  "界面：打开听话的应用" "$CAGE" gui
 check  "界面：报告成功" dialog_has "它把数据存进了保险箱"
 check  "界面：列表里有搬进来的应用" dialog_has "Bad|Both"
-answers "更多…" "打开保险箱里的其他应用" "Bad" "好"
+answers "$OTHER" "Bad" "好"
 "$CAGE" gui
 check  "界面：报告不听话的应用" dialog_has "建议现在就退出它"
-answers "更多…" "打开保险箱里的其他应用" "CANCEL"
+answers "$OTHER" "CANCEL"
 check  "界面：列表里点取消" "$CAGE" gui
 mv "$HOME/Cage/Applications" "$HOME/Cage/Applications.away"
 mkdir "$HOME/Cage/Applications"
-answers "更多…" "打开保险箱里的其他应用" "好"
+answers "$OTHER" "好"
 "$CAGE" gui
 check  "界面：保险箱里没有应用时给出指引" dialog_has "保险箱里还没有应用"
 "$CAGE" close >/dev/null
@@ -641,8 +800,14 @@ check  "报警时返回失败" test "$rc" -ne 0
 rm "$STATE/silent"
 touch "$STATE/no-redirect"
 out=$("$CAGE" claude-app 2>&1)
-check  "仍写在外面时报警并列出位置" out_has "$out" "Library/Application Support/Claude"
+check  "仍写在外面时报警并列出位置" out_has "$out" "它写到了：$HOME/Library/Application Support/Claude"
 rm "$STATE/no-redirect"
+touch "$STATE/claude-running"
+: > "$STATE/calls"
+out=$("$CAGE" claude-app 2>&1)
+check  "普通 Claude 开着时要求先退出" out_has "$out" "还开着"
+refute "这时没有启动应用" grep -q claude-launch "$STATE/calls"
+rm "$STATE/claude-running"
 out=$("$CAGE" claude-app 2>&1)
 check  "外面有残留时提醒封存" out_has "$out" "claude-seal"
 
@@ -669,8 +834,13 @@ touch "$STATE/claude-running"
 refute "Claude 开着时不封存" "$CAGE" claude-seal
 check  "开着时原件不动" test -f "$HOME/.claude/history.jsonl"
 rm "$STATE/claude-running"
+touch "$STATE/claude-cli-running"
+refute "Claude Code 在运行时不封存" "$CAGE" claude-seal
+check  "这时原件不动" test -f "$HOME/.claude/history.jsonl"
+rm "$STATE/claude-cli-running"
 out=$("$CAGE" claude-seal 2>&1); rc=$?
 check  "封存成功" test "$rc" -eq 0
+check  "如实说明一起搬走了什么" out_has "$out" "一起搬走的还有"
 check  "提醒钥匙串里的令牌要另外退出登录" out_has "$out" "claude /logout"
 S=$(csealed)
 check  "会话记录进了保险箱" test -f "$S/.claude/projects/p/s.jsonl"
@@ -687,29 +857,49 @@ out=$("$CAGE" audit 2>&1)
 check  "封存后体检不再报" out_has "$out" "没有发现 Claude 的登录信息"
 
 echo "== Claude：图形界面 =="
-CMENU="打开 Claude 桌面应用"
+CMENU="打开 Claude"
 make_claude_outside
+touch "$STATE/claude-cli-running"
 : > "$STATE/calls"
-answers "更多…" "$CMENU" "封存进保险箱" "好"
+answers "$CMENU" "封存后打开" "好"
+"$CAGE" gui
+check  "Claude Code 在运行时不封存" dialog_has "Claude Code 还在终端里运行"
+check  "这时原件不动" test -f "$HOME/.claude/history.jsonl"
+refute "这时也不启动" grep -q claude-launch "$STATE/calls"
+rm "$STATE/claude-cli-running"
+answers "$CMENU" "封存后打开" "好"
 check  "界面里封存并打开" "$CAGE" gui
+check  "封存前如实说明会搬走什么" dialog_has "会一起搬走的还有"
 refute "外面的会话记录已删除" test -e "$HOME/.claude/projects"
 check  "封存后启动了 Claude" grep -q claude-launch "$STATE/calls"
+check  "成功后发了通知" dialog_has "Claude 已打开，数据存在保险箱里"
 check  "对话框的回答都用完了" left
 make_claude_outside
-answers "更多…" "$CMENU" "先不管"
+answers "$CMENU" "不封存，直接打开"
 "$CAGE" gui
-check  "先不管时外面的原件保留" test -f "$HOME/.claude/history.jsonl"
+check  "不封存时外面的原件保留" test -f "$HOME/.claude/history.jsonl"
 "$CAGE" claude-seal >/dev/null 2>&1
+touch "$STATE/claude-running"
+: > "$STATE/calls"
+answers "$CMENU" "好"
+"$CAGE" gui
+check  "普通 Claude 开着时要求先退出" dialog_has "还开着"
+refute "这时没有启动" grep -q claude-launch "$STATE/calls"
+rm "$STATE/claude-running"
 mv "$CLDIR/app-data" "$CLDIR/app-data.old"
-answers "更多…" "$CMENU" "好"
+answers "$CMENU" "CANCEL"
 "$CAGE" gui
-check  "第一次打开时说明要重新登录" dialog_has "第一次需要重新登录"
+check  "第一次打开前先说明" dialog_has "第一次要重新登录"
 check  "说明了聊天记录在服务器上" dialog_has "Anthropic 的服务器"
-answers "更多…" "$CMENU"
+refute "说明页点取消就不启动" grep -q claude-launch "$STATE/calls"
+answers "$CMENU" "打开"
 "$CAGE" gui
-refute "之后不再重复说明" dialog_has "第一次需要重新登录"
+check  "说明页点打开后启动" grep -q claude-launch "$STATE/calls"
+answers "$CMENU"
+"$CAGE" gui
+refute "之后不再重复说明" dialog_has "第一次要重新登录"
 touch "$STATE/no-redirect"
-answers "更多…" "$CMENU" "好"
+answers "$CMENU" "好"
 "$CAGE" gui
 check  "界面里仍写在外面时报警" dialog_has "请先不要登录"
 rm "$STATE/no-redirect"
@@ -738,6 +928,10 @@ refute "令牌文件已删除" test -e "$CLDIR/oauth-token"
 refute "没装 claude 时报错" "$CAGE" claude
 "$CAGE" close >/dev/null
 refute "锁着时 cage claude 拒绝" env PATH="$TMP/cli:$PATH" "$CAGE" claude
+
+echo "== 测试和界面对得上 =="
+refute "所有回答都是对话框里真有的按钮或选项" test -s "$STATE/stub-errors"
+[ -s "$STATE/stub-errors" ] && sed 's/^/    /' "$STATE/stub-errors"
 
 echo
 echo "通过 $PASS 项，失败 $FAIL 项"
